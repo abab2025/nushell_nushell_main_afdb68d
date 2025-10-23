@@ -47,11 +47,7 @@ fn style_get_attr(s: Style) -> Option<String> {
         attrs.push('u');
     };
 
-    if attrs.is_empty() {
-        None
-    } else {
-        Some(attrs)
-    }
+    if attrs.is_empty() { None } else { Some(attrs) }
 }
 
 fn color_to_string(color: Color) -> Option<String> {
@@ -104,7 +100,7 @@ pub fn color_record_to_nustyle(value: &Value) -> Style {
         for (k, v) in record {
             // Because config already type-checked the color_config records, this doesn't bother giving errors
             // if there are unrecognised keys or bad values.
-            if let Ok(v) = v.as_string() {
+            if let Ok(v) = v.coerce_string() {
                 match k.as_str() {
                     "fg" => fg = Some(v),
 
@@ -565,7 +561,7 @@ pub fn lookup_style(s: &str) -> Style {
         "grey85" | "xterm_grey85" => Color::Fixed(253).normal(),
         "grey89" | "xterm_grey89" => Color::Fixed(254).normal(),
         "grey93" | "xterm_grey93" => Color::Fixed(255).normal(),
-        _ => Color::White.normal(),
+        _ => Color::Default.normal(),
     }
 }
 
@@ -578,7 +574,7 @@ fn fill_modifiers(attrs: &str, style: &mut Style) {
     //
     // since we can combine styles like bold-italic, iterate through the chars
     // and set the bools for later use in the nu_ansi_term::Style application
-    for ch in attrs.to_lowercase().chars() {
+    for ch in attrs.chars().map(|c| c.to_ascii_lowercase()) {
         match ch {
             'l' => style.is_blink = true,
             'b' => style.is_bold = true,

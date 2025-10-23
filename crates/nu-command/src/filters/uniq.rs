@@ -1,13 +1,8 @@
-use crate::formats::value_to_string;
 use itertools::Itertools;
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{
-    record, Category, Example, IntoPipelineData, PipelineData, PipelineMetadata, Record,
-    ShellError, Signature, Span, Type, Value,
-};
-use std::collections::hash_map::IntoIter;
-use std::collections::HashMap;
+use nu_engine::command_prelude::*;
+use nu_protocol::PipelineMetadata;
+use nu_utils::IgnoreCaseExt;
+use std::collections::{HashMap, hash_map::IntoIter};
 
 #[derive(Clone)]
 pub struct Uniq;
@@ -19,17 +14,10 @@ impl Command for Uniq {
 
     fn signature(&self) -> Signature {
         Signature::build("uniq")
-            .input_output_types(vec![
-                (
-                    Type::List(Box::new(Type::Any)),
-                    Type::List(Box::new(Type::Any)),
-                ),
-                (
-                    // -c
-                    Type::List(Box::new(Type::Any)),
-                    Type::Table(vec![]),
-                ),
-            ])
+            .input_output_types(vec![(
+                Type::List(Box::new(Type::Any)),
+                Type::List(Box::new(Type::Any)),
+            )])
             .switch(
                 "count",
                 "Return a table containing the distinct input values together with their counts",
@@ -53,12 +41,12 @@ impl Command for Uniq {
             .category(Category::Filters)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Return the distinct values in the input."
     }
 
     fn search_terms(&self) -> Vec<&str> {
-        vec!["distinct", "deduplicate"]
+        vec!["distinct", "deduplicate", "count"]
     }
 
     fn run(
@@ -83,7 +71,7 @@ impl Command for Uniq {
         )
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "Return the distinct values of a list/table (remove duplicates so that each value occurs once only)",
@@ -96,43 +84,34 @@ impl Command for Uniq {
             Example {
                 description: "Return the input values that occur more than once",
                 example: "[1 2 2] | uniq -d",
-                result: Some(Value::list(
-                    vec![Value::test_int(2)],
-                    Span::test_data(),
-                )),
+                result: Some(Value::list(vec![Value::test_int(2)], Span::test_data())),
             },
             Example {
                 description: "Return the input values that occur once only",
-                example: "[1 2 2] | uniq -u",
-                result: Some(Value::list(
-                    vec![Value::test_int(1)],
-                    Span::test_data(),
-                )),
+                example: "[1 2 2] | uniq --unique",
+                result: Some(Value::list(vec![Value::test_int(1)], Span::test_data())),
             },
             Example {
                 description: "Ignore differences in case when comparing input values",
-                example: "['hello' 'goodbye' 'Hello'] | uniq -i",
-                result: Some(Value::list(
-                    vec![Value::test_string("hello"), Value::test_string("goodbye")],
-                    Span::test_data(),
-                )),
+                example: "['hello' 'goodbye' 'Hello'] | uniq --ignore-case",
+                result: Some(Value::test_list(vec![
+                    Value::test_string("hello"),
+                    Value::test_string("goodbye"),
+                ])),
             },
             Example {
                 description: "Return a table containing the distinct input values together with their counts",
-                example: "[1 2 2] | uniq -c",
-                result: Some(Value::list(
-                    vec![
-                        Value::test_record(Record {
-                            cols: vec!["value".to_string(), "count".to_string()],
-                            vals: vec![Value::test_int(1), Value::test_int(1)],
-                        }),
-                        Value::test_record(Record {
-                            cols: vec!["value".to_string(), "count".to_string()],
-                            vals: vec![Value::test_int(2), Value::test_int(2)],
-                        }),
-                    ],
-                    Span::test_data(),
-                )),
+                example: "[1 2 2] | uniq --count",
+                result: Some(Value::test_list(vec![
+                    Value::test_record(record! {
+                        "value" => Value::test_int(1),
+                        "count" => Value::test_int(1),
+                    }),
+                    Value::test_record(record! {
+                        "value" => Value::test_int(2),
+                        "count" => Value::test_int(2),
+                    }),
+                ])),
             },
         ]
     }
@@ -174,7 +153,7 @@ impl ValueCounter {
         ValueCounter {
             val,
             val_to_compare: if flag_ignore_case {
-                clone_to_lowercase(&vals_to_compare.with_span(Span::unknown()))
+                clone_to_folded_case(&vals_to_compare.with_span(Span::unknown()))
             } else {
                 vals_to_compare.with_span(Span::unknown())
             },
@@ -184,18 +163,18 @@ impl ValueCounter {
     }
 }
 
-fn clone_to_lowercase(value: &Value) -> Value {
+fn clone_to_folded_case(value: &Value) -> Value {
     let span = value.span();
     match value {
-        Value::String { val: s, .. } => Value::string(s.clone().to_lowercase(), span),
+        Value::String { val: s, .. } => Value::string(s.clone().to_folded_case(), span),
         Value::List { vals: vec, .. } => {
-            Value::list(vec.iter().map(clone_to_lowercase).collect(), span)
+            Value::list(vec.iter().map(clone_to_folded_case).collect(), span)
         }
         Value::Record { val: record, .. } => Value::record(
-            Record {
-                cols: record.cols.clone(),
-                vals: record.vals.iter().map(clone_to_lowercase).collect(),
-            },
+            record
+                .iter()
+                .map(|(k, v)| (k.to_owned(), clone_to_folded_case(v)))
+                .collect(),
             span,
         ),
         other => other.clone(),
@@ -206,24 +185,19 @@ fn sort_attributes(val: Value) -> Value {
     let span = val.span();
     match val {
         Value::Record { val, .. } => {
+            // TODO: sort inplace
             let sorted = val
+                .into_owned()
                 .into_iter()
                 .sorted_by(|a, b| a.0.cmp(&b.0))
                 .collect_vec();
 
-            let sorted_cols = sorted.clone().into_iter().map(|a| a.0).collect_vec();
-            let sorted_vals = sorted
+            let record = sorted
                 .into_iter()
-                .map(|a| sort_attributes(a.1))
-                .collect_vec();
+                .map(|(k, v)| (k, sort_attributes(v)))
+                .collect();
 
-            Value::record(
-                Record {
-                    cols: sorted_cols,
-                    vals: sorted_vals,
-                },
-                span,
-            )
+            Value::record(record, span)
         }
         Value::List { vals, .. } => {
             Value::list(vals.into_iter().map(sort_attributes).collect_vec(), span)
@@ -232,9 +206,15 @@ fn sort_attributes(val: Value) -> Value {
     }
 }
 
-fn generate_key(item: &ValueCounter) -> Result<String, ShellError> {
+fn generate_key(engine_state: &EngineState, item: &ValueCounter) -> Result<String, ShellError> {
     let value = sort_attributes(item.val_to_compare.clone()); //otherwise, keys could be different for Records
-    value_to_string(&value, Span::unknown(), 0, None)
+    nuon::to_nuon(
+        engine_state,
+        &value,
+        nuon::ToStyle::Default,
+        Some(Span::unknown()),
+        false,
+    )
 }
 
 fn generate_results_with_count(head: Span, uniq_values: Vec<ValueCounter>) -> Vec<Value> {
@@ -254,24 +234,24 @@ fn generate_results_with_count(head: Span, uniq_values: Vec<ValueCounter>) -> Ve
 
 pub fn uniq(
     engine_state: &EngineState,
-    _stack: &mut Stack,
+    stack: &mut Stack,
     call: &Call,
     input: Vec<Value>,
     item_mapper: Box<dyn Fn(ItemMapperState) -> ValueCounter>,
-    metadata: Option<Box<PipelineMetadata>>,
+    metadata: Option<PipelineMetadata>,
 ) -> Result<PipelineData, ShellError> {
-    let ctrlc = engine_state.ctrlc.clone();
     let head = call.head;
-    let flag_show_count = call.has_flag("count");
-    let flag_show_repeated = call.has_flag("repeated");
-    let flag_ignore_case = call.has_flag("ignore-case");
-    let flag_only_uniques = call.has_flag("unique");
+    let flag_show_count = call.has_flag(engine_state, stack, "count")?;
+    let flag_show_repeated = call.has_flag(engine_state, stack, "repeated")?;
+    let flag_ignore_case = call.has_flag(engine_state, stack, "ignore-case")?;
+    let flag_only_uniques = call.has_flag(engine_state, stack, "unique")?;
 
+    let signals = engine_state.signals().clone();
     let uniq_values = input
         .into_iter()
         .enumerate()
         .map_while(|(index, item)| {
-            if nu_utils::ctrl_c::was_pressed(&ctrlc) {
+            if signals.interrupted() {
                 return None;
             }
             Some(item_mapper(ItemMapperState {
@@ -283,7 +263,7 @@ pub fn uniq(
         .try_fold(
             HashMap::<String, ValueCounter>::new(),
             |mut counter, item| {
-                let key = generate_key(&item);
+                let key = generate_key(engine_state, &item);
 
                 match key {
                     Ok(key) => {
@@ -318,9 +298,7 @@ pub fn uniq(
         uniq_values.into_iter().map(|v| v.val).collect()
     };
 
-    Ok(Value::list(result, head)
-        .into_pipeline_data()
-        .set_metadata(metadata))
+    Ok(Value::list(result, head).into_pipeline_data_with_metadata(metadata))
 }
 
 fn sort(iter: IntoIter<String, ValueCounter>) -> Vec<ValueCounter> {

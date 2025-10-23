@@ -1,10 +1,5 @@
-use nu_cmd_base::input_handler::{operate, CmdArgument};
-use nu_engine::CallExt;
-use nu_protocol::ast::Call;
-use nu_protocol::ast::CellPath;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::Category;
-use nu_protocol::{Example, PipelineData, ShellError, Signature, Span, SyntaxShape, Type, Value};
+use nu_cmd_base::input_handler::{CmdArgument, operate};
+use nu_engine::command_prelude::*;
 
 struct Arguments {
     added_data: Vec<u8>,
@@ -36,11 +31,11 @@ impl Command for BytesAdd {
                     Type::List(Box::new(Type::Binary)),
                     Type::List(Box::new(Type::Binary)),
                 ),
-                (Type::Table(vec![]), Type::Table(vec![])),
-                (Type::Record(vec![]), Type::Record(vec![])),
+                (Type::table(), Type::table()),
+                (Type::record(), Type::record()),
             ])
             .allow_variants_without_examples(true)
-            .required("data", SyntaxShape::Binary, "the binary to add")
+            .required("data", SyntaxShape::Binary, "The binary to add.")
             .named(
                 "index",
                 SyntaxShape::Int,
@@ -51,12 +46,12 @@ impl Command for BytesAdd {
             .rest(
                 "rest",
                 SyntaxShape::CellPath,
-                "for a data structure input, add bytes to the data at the given cell paths",
+                "For a data structure input, add bytes to the data at the given cell paths.",
             )
             .category(Category::Bytes)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Add specified bytes to the input."
     }
 
@@ -75,7 +70,7 @@ impl Command for BytesAdd {
         let cell_paths: Vec<CellPath> = call.rest(engine_state, stack, 1)?;
         let cell_paths = (!cell_paths.is_empty()).then_some(cell_paths);
         let index: Option<usize> = call.get_flag(engine_state, stack, "index")?;
-        let end = call.has_flag("end");
+        let end = call.has_flag(engine_state, stack, "end")?;
 
         let arg = Arguments {
             added_data,
@@ -83,36 +78,40 @@ impl Command for BytesAdd {
             end,
             cell_paths,
         };
-        operate(add, arg, input, call.head, engine_state.ctrlc.clone())
+        operate(add, arg, input, call.head, engine_state.signals())
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "Add bytes `0x[AA]` to `0x[1F FF AA AA]`",
                 example: "0x[1F FF AA AA] | bytes add 0x[AA]",
-                result: Some(Value::binary(vec![0xAA, 0x1F, 0xFF, 0xAA, 0xAA],
+                result: Some(Value::binary(
+                    vec![0xAA, 0x1F, 0xFF, 0xAA, 0xAA],
                     Span::test_data(),
                 )),
             },
             Example {
                 description: "Add bytes `0x[AA BB]` to `0x[1F FF AA AA]` at index 1",
-                example: "0x[1F FF AA AA] | bytes add 0x[AA BB] -i 1",
-                result: Some(Value::binary(vec![0x1F, 0xAA, 0xBB, 0xFF, 0xAA, 0xAA],
+                example: "0x[1F FF AA AA] | bytes add 0x[AA BB] --index 1",
+                result: Some(Value::binary(
+                    vec![0x1F, 0xAA, 0xBB, 0xFF, 0xAA, 0xAA],
                     Span::test_data(),
                 )),
             },
             Example {
                 description: "Add bytes `0x[11]` to `0x[FF AA AA]` at the end",
-                example: "0x[FF AA AA] | bytes add 0x[11] -e",
-                result: Some(Value::binary(vec![0xFF, 0xAA, 0xAA, 0x11],
+                example: "0x[FF AA AA] | bytes add 0x[11] --end",
+                result: Some(Value::binary(
+                    vec![0xFF, 0xAA, 0xAA, 0x11],
                     Span::test_data(),
                 )),
             },
             Example {
                 description: "Add bytes `0x[11 22 33]` to `0x[FF AA AA]` at the end, at index 1(the index is start from end)",
-                example: "0x[FF AA BB] | bytes add 0x[11 22 33] -e -i 1",
-                result: Some(Value::binary(vec![0xFF, 0xAA, 0x11, 0x22, 0x33, 0xBB],
+                example: "0x[FF AA BB] | bytes add 0x[11 22 33] --end --index 1",
+                result: Some(Value::binary(
+                    vec![0xFF, 0xAA, 0x11, 0x22, 0x33, 0xBB],
                     Span::test_data(),
                 )),
             },
@@ -153,14 +152,14 @@ fn add_impl(input: &[u8], args: &Arguments, span: Span) -> Value {
                 Value::binary(result, span)
             }
         }
-        Some(mut indx) => {
+        Some(mut index) => {
             let inserted_index = if args.end {
-                input.len().saturating_sub(indx)
+                input.len().saturating_sub(index)
             } else {
-                if indx > input.len() {
-                    indx = input.len()
+                if index > input.len() {
+                    index = input.len()
                 }
-                indx
+                index
             };
             let mut result = vec![];
             let mut prev_data = input[..inserted_index].to_vec();

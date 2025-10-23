@@ -1,186 +1,196 @@
-/// Lite parsing converts a flat stream of tokens from the lexer to a syntax element structure that
-/// can be parsed.
+//! Lite parsing converts a flat stream of tokens from the lexer to a syntax element structure that
+//! can be parsed.
+
 use crate::{Token, TokenContents};
+use itertools::{Either, Itertools};
+use nu_protocol::{ParseError, Span, ast::RedirectionSource, engine::StateWorkingSet};
+use std::mem;
 
-use nu_protocol::{ast::Redirection, ParseError, Span};
-
-#[derive(Debug)]
-pub struct LiteCommand {
-    pub comments: Vec<Span>,
-    pub parts: Vec<Span>,
+#[derive(Debug, Clone, Copy)]
+pub enum LiteRedirectionTarget {
+    File {
+        connector: Span,
+        file: Span,
+        append: bool,
+    },
+    Pipe {
+        connector: Span,
+    },
 }
 
-impl Default for LiteCommand {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl LiteCommand {
-    pub fn new() -> Self {
-        Self {
-            comments: vec![],
-            parts: vec![],
+impl LiteRedirectionTarget {
+    pub fn connector(&self) -> Span {
+        match self {
+            LiteRedirectionTarget::File { connector, .. }
+            | LiteRedirectionTarget::Pipe { connector } => *connector,
         }
     }
 
-    pub fn push(&mut self, span: Span) {
+    pub fn spans(&self) -> impl Iterator<Item = Span> {
+        match *self {
+            LiteRedirectionTarget::File {
+                connector, file, ..
+            } => Either::Left([connector, file].into_iter()),
+            LiteRedirectionTarget::Pipe { connector } => Either::Right(std::iter::once(connector)),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum LiteRedirection {
+    Single {
+        source: RedirectionSource,
+        target: LiteRedirectionTarget,
+    },
+    Separate {
+        out: LiteRedirectionTarget,
+        err: LiteRedirectionTarget,
+    },
+}
+
+impl LiteRedirection {
+    pub fn spans(&self) -> impl Iterator<Item = Span> {
+        match self {
+            LiteRedirection::Single { target, .. } => Either::Left(target.spans()),
+            LiteRedirection::Separate { out, err } => {
+                Either::Right(out.spans().chain(err.spans()).sorted())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LiteCommand {
+    pub pipe: Option<Span>,
+    pub comments: Vec<Span>,
+    pub parts: Vec<Span>,
+    pub redirection: Option<LiteRedirection>,
+    /// one past the end indices of attributes
+    pub attribute_idx: Vec<usize>,
+}
+
+impl LiteCommand {
+    fn push(&mut self, span: Span) {
         self.parts.push(span);
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.parts.is_empty()
+    fn check_accepts_redirection(&self, span: Span) -> Option<ParseError> {
+        self.parts
+            .is_empty()
+            .then_some(ParseError::UnexpectedRedirection { span })
+    }
+
+    fn try_add_redirection(
+        &mut self,
+        source: RedirectionSource,
+        target: LiteRedirectionTarget,
+    ) -> Result<(), ParseError> {
+        let redirection = match (self.redirection.take(), source) {
+            (None, _) if self.parts.is_empty() => Err(ParseError::UnexpectedRedirection {
+                span: target.connector(),
+            }),
+            (None, source) => Ok(LiteRedirection::Single { source, target }),
+            (
+                Some(LiteRedirection::Single {
+                    source: RedirectionSource::Stdout,
+                    target: out,
+                }),
+                RedirectionSource::Stderr,
+            ) => Ok(LiteRedirection::Separate { out, err: target }),
+            (
+                Some(LiteRedirection::Single {
+                    source: RedirectionSource::Stderr,
+                    target: err,
+                }),
+                RedirectionSource::Stdout,
+            ) => Ok(LiteRedirection::Separate { out: target, err }),
+            (
+                Some(LiteRedirection::Single {
+                    source,
+                    target: first,
+                }),
+                _,
+            ) => Err(ParseError::MultipleRedirections(
+                source,
+                first.connector(),
+                target.connector(),
+            )),
+            (
+                Some(LiteRedirection::Separate { out, .. }),
+                RedirectionSource::Stdout | RedirectionSource::StdoutAndStderr,
+            ) => Err(ParseError::MultipleRedirections(
+                RedirectionSource::Stdout,
+                out.connector(),
+                target.connector(),
+            )),
+            (Some(LiteRedirection::Separate { err, .. }), RedirectionSource::Stderr) => {
+                Err(ParseError::MultipleRedirections(
+                    RedirectionSource::Stderr,
+                    err.connector(),
+                    target.connector(),
+                ))
+            }
+        }?;
+
+        self.redirection = Some(redirection);
+
+        Ok(())
+    }
+
+    pub fn parts_including_redirection(&self) -> impl Iterator<Item = Span> + '_ {
+        self.parts
+            .iter()
+            .copied()
+            .chain(
+                self.redirection
+                    .iter()
+                    .flat_map(|redirection| redirection.spans()),
+            )
+            .sorted_unstable_by_key(|a| (a.start, a.end))
+    }
+
+    pub fn command_parts(&self) -> &[Span] {
+        let command_start = self.attribute_idx.last().copied().unwrap_or(0);
+        &self.parts[command_start..]
+    }
+
+    pub fn has_attributes(&self) -> bool {
+        !self.attribute_idx.is_empty()
+    }
+
+    pub fn attribute_commands(&'_ self) -> impl Iterator<Item = LiteCommand> + '_ {
+        std::iter::once(0)
+            .chain(self.attribute_idx.iter().copied())
+            .tuple_windows()
+            .map(|(s, e)| LiteCommand {
+                parts: self.parts[s..e].to_owned(),
+                ..Default::default()
+            })
     }
 }
 
-// Note: the Span is the span of the connector not the whole element
-#[derive(Debug)]
-pub enum LiteElement {
-    Command(Option<Span>, LiteCommand),
-    Redirection(Span, Redirection, LiteCommand),
-    // SeparateRedirection variant can only be generated by two different Redirection variant
-    SeparateRedirection {
-        out: (Span, LiteCommand),
-        err: (Span, LiteCommand),
-    },
-    // SameTargetRedirection variant can only be generated by Command with Redirection::OutAndErr
-    SameTargetRedirection {
-        cmd: (Option<Span>, LiteCommand),
-        redirection: (Span, LiteCommand),
-    },
-}
-
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct LitePipeline {
-    pub commands: Vec<LiteElement>,
+    pub commands: Vec<LiteCommand>,
 }
 
 impl LitePipeline {
-    pub fn new() -> Self {
-        Self { commands: vec![] }
-    }
-
-    pub fn push(&mut self, element: LiteElement) {
-        self.commands.push(element);
-    }
-
-    pub fn insert(&mut self, index: usize, element: LiteElement) {
-        self.commands.insert(index, element);
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.commands.is_empty()
+    fn push(&mut self, element: &mut LiteCommand) {
+        if !element.parts.is_empty() || element.redirection.is_some() {
+            self.commands.push(mem::take(element));
+        }
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Default)]
 pub struct LiteBlock {
     pub block: Vec<LitePipeline>,
 }
 
-impl Default for LiteBlock {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl LiteBlock {
-    pub fn new() -> Self {
-        Self { block: vec![] }
-    }
-
-    pub fn push(&mut self, mut pipeline: LitePipeline) {
-        // once we push `pipeline` to our block
-        // the block takes ownership of `pipeline`, which means that
-        // our `pipeline` is complete on collecting commands.
-        self.merge_redirections(&mut pipeline);
-        self.merge_cmd_with_outerr_redirection(&mut pipeline);
-
-        self.block.push(pipeline);
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.block.is_empty()
-    }
-
-    fn merge_cmd_with_outerr_redirection(&self, pipeline: &mut LitePipeline) {
-        let mut cmd_index = None;
-        let mut outerr_index = None;
-        for (index, cmd) in pipeline.commands.iter().enumerate() {
-            if let LiteElement::Command(..) = cmd {
-                cmd_index = Some(index);
-            }
-            if let LiteElement::Redirection(_span, Redirection::StdoutAndStderr, _target_cmd) = cmd
-            {
-                outerr_index = Some(index);
-                break;
-            }
-        }
-        if let (Some(cmd_index), Some(outerr_index)) = (cmd_index, outerr_index) {
-            // we can make sure that cmd_index is less than outerr_index.
-            let outerr_redirect = pipeline.commands.remove(outerr_index);
-            let cmd = pipeline.commands.remove(cmd_index);
-            // `outerr_redirect` and `cmd` should always be `LiteElement::Command` and `LiteElement::Redirection`
-            if let (
-                LiteElement::Command(cmd_span, lite_cmd),
-                LiteElement::Redirection(span, _, outerr_cmd),
-            ) = (cmd, outerr_redirect)
-            {
-                pipeline.insert(
-                    cmd_index,
-                    LiteElement::SameTargetRedirection {
-                        cmd: (cmd_span, lite_cmd),
-                        redirection: (span, outerr_cmd),
-                    },
-                )
-            }
-        }
-    }
-
-    fn merge_redirections(&self, pipeline: &mut LitePipeline) {
-        // In case our command may contains both stdout and stderr redirection.
-        // We pick them out and Combine them into one LiteElement::SeparateRedirection variant.
-        let mut stdout_index = None;
-        let mut stderr_index = None;
-        for (index, cmd) in pipeline.commands.iter().enumerate() {
-            if let LiteElement::Redirection(_span, redirection, _target_cmd) = cmd {
-                match *redirection {
-                    Redirection::Stderr => stderr_index = Some(index),
-                    Redirection::Stdout => stdout_index = Some(index),
-                    Redirection::StdoutAndStderr => {}
-                }
-            }
-        }
-
-        if let (Some(out_indx), Some(err_indx)) = (stdout_index, stderr_index) {
-            let (out_redirect, err_redirect, new_indx) = {
-                // to avoid panic, we need to remove commands which have larger index first.
-                if out_indx > err_indx {
-                    let out_redirect = pipeline.commands.remove(out_indx);
-                    let err_redirect = pipeline.commands.remove(err_indx);
-                    (out_redirect, err_redirect, err_indx)
-                } else {
-                    let err_redirect = pipeline.commands.remove(err_indx);
-                    let out_redirect = pipeline.commands.remove(out_indx);
-                    (out_redirect, err_redirect, out_indx)
-                }
-            };
-            // `out_redirect` and `err_redirect` should always be `LiteElement::Redirection`
-            if let (
-                LiteElement::Redirection(out_span, _, out_command),
-                LiteElement::Redirection(err_span, _, err_command),
-            ) = (out_redirect, err_redirect)
-            {
-                // using insert with specific index to keep original
-                // pipeline commands order.
-                pipeline.insert(
-                    new_indx,
-                    LiteElement::SeparateRedirection {
-                        out: (out_span, out_command),
-                        err: (err_span, err_command),
-                    },
-                )
-            }
+    fn push(&mut self, pipeline: &mut LitePipeline) {
+        if !pipeline.commands.is_empty() {
+            self.block.push(mem::take(pipeline));
         }
     }
 }
@@ -199,277 +209,302 @@ fn last_non_comment_token(tokens: &[Token], cur_idx: usize) -> Option<TokenConte
     None
 }
 
-pub fn lite_parse(tokens: &[Token]) -> (LiteBlock, Option<ParseError>) {
-    let mut block = LiteBlock::new();
-    let mut curr_pipeline = LitePipeline::new();
-    let mut curr_command = LiteCommand::new();
+#[derive(PartialEq, Eq)]
+enum Mode {
+    Assignment,
+    Attribute,
+    Normal,
+}
 
-    let mut last_token = TokenContents::Eol;
-
-    let mut last_connector = TokenContents::Pipe;
-    let mut last_connector_span: Option<Span> = None;
-
+pub fn lite_parse(
+    tokens: &[Token],
+    working_set: &StateWorkingSet,
+) -> (LiteBlock, Option<ParseError>) {
     if tokens.is_empty() {
-        return (LiteBlock::new(), None);
+        return (LiteBlock::default(), None);
     }
 
-    let mut curr_comment: Option<Vec<Span>> = None;
+    let mut block = LiteBlock::default();
+    let mut pipeline = LitePipeline::default();
+    let mut command = LiteCommand::default();
 
+    let mut last_token = TokenContents::Eol;
+    let mut file_redirection = None;
+    let mut curr_comment: Option<Vec<Span>> = None;
+    let mut mode = Mode::Normal;
     let mut error = None;
 
     for (idx, token) in tokens.iter().enumerate() {
-        match &token.contents {
-            TokenContents::PipePipe => {
-                error = error.or(Some(ParseError::ShellOrOr(token.span)));
-                curr_command.push(token.span);
-                last_token = TokenContents::Item;
-            }
-            TokenContents::Item => {
-                // If we have a comment, go ahead and attach it
-                if let Some(curr_comment) = curr_comment.take() {
-                    curr_command.comments = curr_comment;
-                }
-                curr_command.push(token.span);
-                last_token = TokenContents::Item;
-            }
-            TokenContents::OutGreaterThan
-            | TokenContents::ErrGreaterThan
-            | TokenContents::OutErrGreaterThan => {
-                if !curr_command.is_empty() {
-                    match last_connector {
-                        TokenContents::OutGreaterThan => {
-                            curr_pipeline.push(LiteElement::Redirection(
-                                last_connector_span
-                                    .expect("internal error: redirection missing span information"),
-                                Redirection::Stdout,
-                                curr_command,
-                            ));
-                        }
-                        TokenContents::ErrGreaterThan => {
-                            curr_pipeline.push(LiteElement::Redirection(
-                                last_connector_span
-                                    .expect("internal error: redirection missing span information"),
-                                Redirection::Stderr,
-                                curr_command,
-                            ));
-                        }
-                        TokenContents::OutErrGreaterThan => {
-                            curr_pipeline.push(LiteElement::Redirection(
-                                last_connector_span
-                                    .expect("internal error: redirection missing span information"),
-                                Redirection::StdoutAndStderr,
-                                curr_command,
-                            ));
-                        }
-                        _ => {
-                            curr_pipeline
-                                .push(LiteElement::Command(last_connector_span, curr_command));
+        match mode {
+            Mode::Attribute => {
+                match &token.contents {
+                    // Consume until semicolon or terminating EOL. Attributes can't contain pipelines or redirections.
+                    TokenContents::Eol | TokenContents::Semicolon => {
+                        command.attribute_idx.push(command.parts.len());
+                        mode = Mode::Normal;
+                        if let TokenContents::Eol | TokenContents::Semicolon = last_token {
+                            // Clear out the comment as we're entering a new comment
+                            curr_comment = None;
+                            pipeline.push(&mut command);
+                            block.push(&mut pipeline);
                         }
                     }
-                    curr_command = LiteCommand::new();
+                    TokenContents::Comment => {
+                        command.comments.push(token.span);
+                        curr_comment = None;
+                    }
+                    _ => command.push(token.span),
                 }
-                last_token = token.contents;
-                last_connector = token.contents;
-                last_connector_span = Some(token.span);
             }
-            TokenContents::Pipe => {
-                if !curr_command.is_empty() {
-                    match last_connector {
-                        TokenContents::OutGreaterThan => {
-                            curr_pipeline.push(LiteElement::Redirection(
-                                token.span,
-                                Redirection::Stdout,
-                                curr_command,
-                            ));
+            Mode::Assignment => {
+                match &token.contents {
+                    // Consume until semicolon or terminating EOL. Assignments absorb pipelines and
+                    // redirections.
+                    TokenContents::Eol => {
+                        // Handle `[Command] [Pipe] ([Comment] | [Eol])+ [Command]`
+                        //
+                        // `[Eol]` branch checks if previous token is `[Pipe]` to construct pipeline
+                        // and so `[Comment] | [Eol]` should be ignore to make it work
+                        let actual_token = last_non_comment_token(tokens, idx);
+                        if actual_token != Some(TokenContents::Pipe) {
+                            mode = Mode::Normal;
+                            pipeline.push(&mut command);
+                            block.push(&mut pipeline);
                         }
-                        TokenContents::ErrGreaterThan => {
-                            curr_pipeline.push(LiteElement::Redirection(
-                                token.span,
-                                Redirection::Stderr,
-                                curr_command,
-                            ));
-                        }
-                        TokenContents::OutErrGreaterThan => {
-                            curr_pipeline.push(LiteElement::Redirection(
-                                token.span,
-                                Redirection::StdoutAndStderr,
-                                curr_command,
-                            ));
-                        }
-                        _ => {
-                            curr_pipeline
-                                .push(LiteElement::Command(last_connector_span, curr_command));
+
+                        if last_token == TokenContents::Eol {
+                            // Clear out the comment as we're entering a new comment
+                            curr_comment = None;
                         }
                     }
-                    curr_command = LiteCommand::new();
+                    TokenContents::Semicolon => {
+                        mode = Mode::Normal;
+                        pipeline.push(&mut command);
+                        block.push(&mut pipeline);
+                    }
+                    TokenContents::Comment => {
+                        command.comments.push(token.span);
+                        curr_comment = None;
+                    }
+                    _ => command.push(token.span),
                 }
-                last_token = TokenContents::Pipe;
-                last_connector = TokenContents::Pipe;
-                last_connector_span = Some(token.span);
             }
-            TokenContents::Eol => {
-                // Handle `[Command] [Pipe] ([Comment] | [Eol])+ [Command]`
-                //
-                // `[Eol]` branch checks if previous token is `[Pipe]` to construct pipeline
-                // and so `[Comment] | [Eol]` should be ignore to make it work
-                let actual_token = last_non_comment_token(tokens, idx);
-                if actual_token != Some(TokenContents::Pipe)
-                    && actual_token != Some(TokenContents::OutGreaterThan)
-                {
-                    if !curr_command.is_empty() {
-                        match last_connector {
-                            TokenContents::OutGreaterThan => {
-                                curr_pipeline.push(LiteElement::Redirection(
-                                    last_connector_span.expect(
-                                        "internal error: redirection missing span information",
-                                    ),
-                                    Redirection::Stdout,
-                                    curr_command,
-                                ));
-                            }
-                            TokenContents::ErrGreaterThan => {
-                                curr_pipeline.push(LiteElement::Redirection(
-                                    last_connector_span.expect(
-                                        "internal error: redirection missing span information",
-                                    ),
-                                    Redirection::Stderr,
-                                    curr_command,
-                                ));
-                            }
-                            TokenContents::OutErrGreaterThan => {
-                                curr_pipeline.push(LiteElement::Redirection(
-                                    last_connector_span.expect(
-                                        "internal error: redirection missing span information",
-                                    ),
-                                    Redirection::StdoutAndStderr,
-                                    curr_command,
-                                ));
-                            }
-                            _ => {
-                                curr_pipeline
-                                    .push(LiteElement::Command(last_connector_span, curr_command));
+            Mode::Normal => {
+                if let Some((source, append, span)) = file_redirection.take() {
+                    match &token.contents {
+                        TokenContents::PipePipe => {
+                            error = error.or(Some(ParseError::ShellOrOr(token.span)));
+                            command.push(span);
+                            command.push(token.span);
+                        }
+                        TokenContents::Item => {
+                            let target = LiteRedirectionTarget::File {
+                                connector: span,
+                                file: token.span,
+                                append,
+                            };
+                            if let Err(err) = command.try_add_redirection(source, target) {
+                                error = error.or(Some(err));
+                                command.push(span);
+                                command.push(token.span)
                             }
                         }
-
-                        curr_command = LiteCommand::new();
-                    }
-
-                    if !curr_pipeline.is_empty() {
-                        block.push(curr_pipeline);
-
-                        curr_pipeline = LitePipeline::new();
-                        last_connector = TokenContents::Pipe;
-                        last_connector_span = None;
-                    }
-                }
-
-                if last_token == TokenContents::Eol {
-                    // Clear out the comment as we're entering a new comment
-                    curr_comment = None;
-                }
-
-                last_token = TokenContents::Eol;
-            }
-            TokenContents::Semicolon => {
-                if !curr_command.is_empty() {
-                    match last_connector {
-                        TokenContents::OutGreaterThan => {
-                            curr_pipeline.push(LiteElement::Redirection(
-                                last_connector_span
-                                    .expect("internal error: redirection missing span information"),
-                                Redirection::Stdout,
-                                curr_command,
-                            ));
+                        TokenContents::AssignmentOperator => {
+                            error = error
+                                .or(Some(ParseError::Expected("redirection target", token.span)));
+                            command.push(span);
+                            command.push(token.span);
                         }
-                        TokenContents::ErrGreaterThan => {
-                            curr_pipeline.push(LiteElement::Redirection(
-                                last_connector_span
-                                    .expect("internal error: redirection missing span information"),
-                                Redirection::Stderr,
-                                curr_command,
-                            ));
+                        TokenContents::OutGreaterThan
+                        | TokenContents::OutGreaterGreaterThan
+                        | TokenContents::ErrGreaterThan
+                        | TokenContents::ErrGreaterGreaterThan
+                        | TokenContents::OutErrGreaterThan
+                        | TokenContents::OutErrGreaterGreaterThan => {
+                            error = error
+                                .or(Some(ParseError::Expected("redirection target", token.span)));
+                            command.push(span);
+                            command.push(token.span);
                         }
-                        TokenContents::OutErrGreaterThan => {
-                            curr_pipeline.push(LiteElement::Redirection(
-                                last_connector_span
-                                    .expect("internal error: redirection missing span information"),
-                                Redirection::StdoutAndStderr,
-                                curr_command,
-                            ));
+                        TokenContents::Pipe
+                        | TokenContents::ErrGreaterPipe
+                        | TokenContents::OutErrGreaterPipe => {
+                            error = error
+                                .or(Some(ParseError::Expected("redirection target", token.span)));
+                            command.push(span);
+                            pipeline.push(&mut command);
+                            command.pipe = Some(token.span);
                         }
-                        _ => {
-                            curr_pipeline
-                                .push(LiteElement::Command(last_connector_span, curr_command));
+                        TokenContents::Eol => {
+                            error = error
+                                .or(Some(ParseError::Expected("redirection target", token.span)));
+                            command.push(span);
+                            pipeline.push(&mut command);
+                        }
+                        TokenContents::Semicolon => {
+                            error = error
+                                .or(Some(ParseError::Expected("redirection target", token.span)));
+                            command.push(span);
+                            pipeline.push(&mut command);
+                            block.push(&mut pipeline);
+                        }
+                        TokenContents::Comment => {
+                            error =
+                                error.or(Some(ParseError::Expected("redirection target", span)));
+                            command.push(span);
+                            command.comments.push(token.span);
+                            curr_comment = None;
                         }
                     }
-
-                    curr_command = LiteCommand::new();
-                }
-
-                if !curr_pipeline.is_empty() {
-                    block.push(curr_pipeline);
-
-                    curr_pipeline = LitePipeline::new();
-                    last_connector = TokenContents::Pipe;
-                    last_connector_span = None;
-                }
-
-                last_token = TokenContents::Semicolon;
-            }
-            TokenContents::Comment => {
-                // Comment is beside something
-                if last_token != TokenContents::Eol {
-                    curr_command.comments.push(token.span);
-                    curr_comment = None;
                 } else {
-                    // Comment precedes something
-                    if let Some(curr_comment) = &mut curr_comment {
-                        curr_comment.push(token.span);
-                    } else {
-                        curr_comment = Some(vec![token.span]);
+                    match &token.contents {
+                        TokenContents::PipePipe => {
+                            error = error.or(Some(ParseError::ShellOrOr(token.span)));
+                            command.push(token.span);
+                        }
+                        TokenContents::Item => {
+                            // FIXME: This is commented out to preserve old parser behavior,
+                            // but we should probably error here.
+                            //
+                            // if element.redirection.is_some() {
+                            //     error = error.or(Some(ParseError::LabeledError(
+                            //         "Unexpected positional".into(),
+                            //         "cannot add positional arguments after output redirection".into(),
+                            //         token.span,
+                            //     )));
+                            // }
+                            //
+                            // For example, this is currently allowed: ^echo thing o> out.txt extra_arg
+
+                            if working_set.get_span_contents(token.span).starts_with(b"@") {
+                                if let TokenContents::Eol | TokenContents::Semicolon = last_token {
+                                    mode = Mode::Attribute;
+                                }
+                                command.push(token.span);
+                            } else {
+                                // If we have a comment, go ahead and attach it
+                                if let Some(curr_comment) = curr_comment.take() {
+                                    command.comments = curr_comment;
+                                }
+                                command.push(token.span);
+                            }
+                        }
+                        TokenContents::AssignmentOperator => {
+                            // When in assignment mode, we'll just consume pipes or redirections as part of
+                            // the command.
+                            mode = Mode::Assignment;
+                            if let Some(curr_comment) = curr_comment.take() {
+                                command.comments = curr_comment;
+                            }
+                            command.push(token.span);
+                        }
+                        TokenContents::OutGreaterThan => {
+                            error = error.or(command.check_accepts_redirection(token.span));
+                            file_redirection = Some((RedirectionSource::Stdout, false, token.span));
+                        }
+                        TokenContents::OutGreaterGreaterThan => {
+                            error = error.or(command.check_accepts_redirection(token.span));
+                            file_redirection = Some((RedirectionSource::Stdout, true, token.span));
+                        }
+                        TokenContents::ErrGreaterThan => {
+                            error = error.or(command.check_accepts_redirection(token.span));
+                            file_redirection = Some((RedirectionSource::Stderr, false, token.span));
+                        }
+                        TokenContents::ErrGreaterGreaterThan => {
+                            error = error.or(command.check_accepts_redirection(token.span));
+                            file_redirection = Some((RedirectionSource::Stderr, true, token.span));
+                        }
+                        TokenContents::OutErrGreaterThan => {
+                            error = error.or(command.check_accepts_redirection(token.span));
+                            file_redirection =
+                                Some((RedirectionSource::StdoutAndStderr, false, token.span));
+                        }
+                        TokenContents::OutErrGreaterGreaterThan => {
+                            error = error.or(command.check_accepts_redirection(token.span));
+                            file_redirection =
+                                Some((RedirectionSource::StdoutAndStderr, true, token.span));
+                        }
+                        TokenContents::ErrGreaterPipe => {
+                            let target = LiteRedirectionTarget::Pipe {
+                                connector: token.span,
+                            };
+                            if let Err(err) =
+                                command.try_add_redirection(RedirectionSource::Stderr, target)
+                            {
+                                error = error.or(Some(err));
+                            }
+                            pipeline.push(&mut command);
+                            command.pipe = Some(token.span);
+                        }
+                        TokenContents::OutErrGreaterPipe => {
+                            let target = LiteRedirectionTarget::Pipe {
+                                connector: token.span,
+                            };
+                            if let Err(err) = command
+                                .try_add_redirection(RedirectionSource::StdoutAndStderr, target)
+                            {
+                                error = error.or(Some(err));
+                            }
+                            pipeline.push(&mut command);
+                            command.pipe = Some(token.span);
+                        }
+                        TokenContents::Pipe => {
+                            pipeline.push(&mut command);
+                            command.pipe = Some(token.span);
+                        }
+                        TokenContents::Eol => {
+                            // Handle `[Command] [Pipe] ([Comment] | [Eol])+ [Command]`
+                            //
+                            // `[Eol]` branch checks if previous token is `[Pipe]` to construct pipeline
+                            // and so `[Comment] | [Eol]` should be ignore to make it work
+                            let actual_token = last_non_comment_token(tokens, idx);
+                            if actual_token != Some(TokenContents::Pipe) {
+                                pipeline.push(&mut command);
+                                block.push(&mut pipeline);
+                            }
+
+                            if last_token == TokenContents::Eol {
+                                // Clear out the comment as we're entering a new comment
+                                curr_comment = None;
+                            }
+                        }
+                        TokenContents::Semicolon => {
+                            pipeline.push(&mut command);
+                            block.push(&mut pipeline);
+                        }
+                        TokenContents::Comment => {
+                            // Comment is beside something
+                            if last_token != TokenContents::Eol {
+                                command.comments.push(token.span);
+                                curr_comment = None;
+                            } else {
+                                // Comment precedes something
+                                if let Some(curr_comment) = &mut curr_comment {
+                                    curr_comment.push(token.span);
+                                } else {
+                                    curr_comment = Some(vec![token.span]);
+                                }
+                            }
+                        }
                     }
                 }
-
-                last_token = TokenContents::Comment;
             }
         }
+
+        last_token = token.contents;
     }
 
-    if !curr_command.is_empty() {
-        match last_connector {
-            TokenContents::OutGreaterThan => {
-                curr_pipeline.push(LiteElement::Redirection(
-                    last_connector_span
-                        .expect("internal error: redirection missing span information"),
-                    Redirection::Stdout,
-                    curr_command,
-                ));
-            }
-            TokenContents::ErrGreaterThan => {
-                curr_pipeline.push(LiteElement::Redirection(
-                    last_connector_span
-                        .expect("internal error: redirection missing span information"),
-                    Redirection::Stderr,
-                    curr_command,
-                ));
-            }
-            TokenContents::OutErrGreaterThan => {
-                curr_pipeline.push(LiteElement::Redirection(
-                    last_connector_span
-                        .expect("internal error: redirection missing span information"),
-                    Redirection::StdoutAndStderr,
-                    curr_command,
-                ));
-            }
-            _ => {
-                curr_pipeline.push(LiteElement::Command(last_connector_span, curr_command));
-            }
-        }
+    if let Some((_, _, span)) = file_redirection {
+        command.push(span);
+        error = error.or(Some(ParseError::Expected("redirection target", span)));
     }
 
-    if !curr_pipeline.is_empty() {
-        block.push(curr_pipeline);
+    if let Mode::Attribute = mode {
+        command.attribute_idx.push(command.parts.len());
     }
+
+    pipeline.push(&mut command);
+    block.push(&mut pipeline);
 
     if last_non_comment_token(tokens, tokens.len()) == Some(TokenContents::Pipe) {
         (
