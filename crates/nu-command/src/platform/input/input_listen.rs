@@ -2,14 +2,10 @@ use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
     EnableMouseCapture, KeyCode, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
-use crossterm::terminal;
-use nu_engine::CallExt;
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{
-    record, Category, Example, IntoPipelineData, PipelineData, ShellError, Signature, Span,
-    SyntaxShape, Type, Value,
-};
+use crossterm::{execute, terminal};
+use nu_engine::command_prelude::*;
+
+use nu_protocol::shell_error::io::IoError;
 use num_traits::AsPrimitive;
 use std::io::stdout;
 
@@ -41,18 +37,18 @@ impl Command for InputListen {
             )
             .input_output_types(vec![(
                 Type::Nothing,
-                Type::Record(vec![
+                Type::Record([
                     ("keycode".to_string(), Type::String),
                     ("modifiers".to_string(), Type::List(Box::new(Type::String))),
-                ]),
+                ].into()),
             )])
     }
 
-    fn usage(&self) -> &str {
-        "Listen for user interface event"
+    fn description(&self) -> &str {
+        "Listen for user interface event."
     }
 
-    fn extra_usage(&self) -> &str {
+    fn extra_description(&self) -> &str {
         r#"There are 5 different type of events: focus, key, mouse, paste, resize. Each will produce a
 corresponding record, distinguished by type field:
 ```
@@ -69,7 +65,7 @@ There are 4 `key_type` variants:
     media - dedicated media keys (play, pause, tracknext ...)
     other - keys not falling under previous categories (up, down, backspace, enter ...)"#
     }
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![Example {
             description: "Listen for a keyboard shortcut and find out how nu receives it",
             example: "input listen --types [key]",
@@ -85,23 +81,56 @@ There are 4 `key_type` variants:
     ) -> Result<PipelineData, ShellError> {
         let head = call.head;
         let event_type_filter = get_event_type_filter(engine_state, stack, call, head)?;
-        let add_raw = call.has_flag("raw");
+        let add_raw = call.has_flag(engine_state, stack, "raw")?;
+        let config = engine_state.get_config();
 
-        terminal::enable_raw_mode()?;
-        let console_state = event_type_filter.enable_events()?;
-        loop {
-            let event = crossterm::event::read().map_err(|_| {
-                ShellError::GenericError(
-                    "Error with user input".to_string(),
-                    "".to_string(),
-                    Some(head),
-                    None,
-                    Vec::new(),
+        terminal::enable_raw_mode().map_err(|err| IoError::new(err, head, None))?;
+
+        if config.use_kitty_protocol {
+            if let Ok(false) = crossterm::terminal::supports_keyboard_enhancement() {
+                println!("WARN: The terminal doesn't support use_kitty_protocol config.\r");
+            }
+
+            // enable kitty protocol
+            //
+            // Note that, currently, only the following support this protocol:
+            // * [kitty terminal](https://sw.kovidgoyal.net/kitty/)
+            // * [foot terminal](https://codeberg.org/dnkl/foot/issues/319)
+            // * [WezTerm terminal](https://wezfurlong.org/wezterm/config/lua/config/enable_kitty_keyboard.html)
+            // * [notcurses library](https://github.com/dankamongmen/notcurses/issues/2131)
+            // * [neovim text editor](https://github.com/neovim/neovim/pull/18181)
+            // * [kakoune text editor](https://github.com/mawww/kakoune/issues/4103)
+            // * [dte text editor](https://gitlab.com/craigbarnes/dte/-/issues/138)
+            // * [ghostty terminal](https://github.com/ghostty-org/ghostty/pull/317)
+            //
+            // Refer to https://sw.kovidgoyal.net/kitty/keyboard-protocol/ if you're curious.
+            let _ = execute!(
+                stdout(),
+                crossterm::event::PushKeyboardEnhancementFlags(
+                    crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
                 )
+            );
+        }
+
+        let console_state = event_type_filter.enable_events(head)?;
+        loop {
+            let event = crossterm::event::read().map_err(|_| ShellError::GenericError {
+                error: "Error with user input".into(),
+                msg: "".into(),
+                span: Some(head),
+                help: None,
+                inner: vec![],
             })?;
             let event = parse_event(head, &event, &event_type_filter, add_raw);
             if let Some(event) = event {
-                terminal::disable_raw_mode()?;
+                terminal::disable_raw_mode().map_err(|err| IoError::new(err, head, None))?;
+                if config.use_kitty_protocol {
+                    let _ = execute!(
+                        std::io::stdout(),
+                        crossterm::event::PopKeyboardEnhancementFlags
+                    );
+                }
+
                 console_state.restore();
                 return Ok(event.into_pipeline_data());
             }
@@ -178,37 +207,40 @@ impl EventTypeFilter {
     }
 
     fn wrong_type_error(head: Span, val: &str, val_span: Span) -> ShellError {
-        ShellError::UnsupportedInput(
-            format!("{} is not a valid event type", val),
-            "value originates from here".into(),
-            head,
-            val_span,
-        )
+        ShellError::UnsupportedInput {
+            msg: format!("{val} is not a valid event type"),
+            input: "value originates from here".into(),
+            msg_span: head,
+            input_span: val_span,
+        }
     }
 
     fn bad_list_error(head: Span, value: &Value) -> ShellError {
-        ShellError::UnsupportedInput(
-            "--types expects a list of strings".to_string(),
-            "value originates from here".into(),
-            head,
-            value.span(),
-        )
+        ShellError::UnsupportedInput {
+            msg: "--types expects a list of strings".to_string(),
+            input: "value originates from here".into(),
+            msg_span: head,
+            input_span: value.span(),
+        }
     }
 
     /// Enable capturing of all events allowed by this filter.
     /// Call [`DeferredConsoleRestore::restore`] when done capturing events to restore
     /// console state
-    fn enable_events(&self) -> Result<DeferredConsoleRestore, ShellError> {
+    fn enable_events(&self, span: Span) -> Result<DeferredConsoleRestore, ShellError> {
         if self.listen_mouse {
-            crossterm::execute!(stdout(), EnableMouseCapture)?;
+            crossterm::execute!(stdout(), EnableMouseCapture)
+                .map_err(|err| IoError::new(err, span, None))?;
         }
 
         if self.listen_paste {
-            crossterm::execute!(stdout(), EnableBracketedPaste)?;
+            crossterm::execute!(stdout(), EnableBracketedPaste)
+                .map_err(|err| IoError::new(err, span, None))?;
         }
 
         if self.listen_focus {
-            crossterm::execute!(stdout(), crossterm::event::EnableFocusChange)?;
+            crossterm::execute!(stdout(), crossterm::event::EnableFocusChange)
+                .map_err(|err| IoError::new(err, span, None))?;
         }
 
         Ok(DeferredConsoleRestore {
@@ -345,9 +377,9 @@ fn get_keycode_name(head: Span, code: &KeyCode) -> (Value, Value) {
     let (typ, code) = match code {
         KeyCode::F(n) => ("f", n.to_string()),
         KeyCode::Char(c) => ("char", c.to_string()),
-        KeyCode::Media(m) => ("media", format!("{m:?}").to_lowercase()),
-        KeyCode::Modifier(m) => ("modifier", format!("{m:?}").to_lowercase()),
-        _ => ("other", format!("{code:?}").to_lowercase()),
+        KeyCode::Media(m) => ("media", format!("{m:?}").to_ascii_lowercase()),
+        KeyCode::Modifier(m) => ("modifier", format!("{m:?}").to_ascii_lowercase()),
+        _ => ("other", format!("{code:?}").to_ascii_lowercase()),
     };
     (Value::string(typ, head), Value::string(code, head))
 }
@@ -365,7 +397,7 @@ fn parse_modifiers(head: Span, modifiers: &KeyModifiers) -> Value {
     let parsed_modifiers = ALL_MODIFIERS
         .iter()
         .filter(|m| modifiers.contains(**m))
-        .map(|m| format!("{m:?}").to_lowercase())
+        .map(|m| format!("{m:?}").to_ascii_lowercase())
         .map(|string| Value::string(string, head))
         .collect();
 

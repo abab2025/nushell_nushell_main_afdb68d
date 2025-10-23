@@ -1,11 +1,6 @@
-use nu_engine::CallExt;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{ast::Call, span};
-use nu_protocol::{
-    Category, Example, IntoInterruptiblePipelineData, IntoPipelineData, PipelineData, ShellError,
-    Signature, Spanned, SyntaxShape, Type, Value,
-};
-use std::process::{Command as CommandSys, Stdio};
+use nu_engine::command_prelude::*;
+use nu_system::build_kill_command;
+use std::process::Stdio;
 
 #[derive(Clone)]
 pub struct Kill;
@@ -15,7 +10,7 @@ impl Command for Kill {
         "kill"
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Kill a process using the process id."
     }
 
@@ -23,12 +18,11 @@ impl Command for Kill {
         let signature = Signature::build("kill")
             .input_output_types(vec![(Type::Nothing, Type::Any)])
             .allow_variants_without_examples(true)
-            .required(
+            .rest(
                 "pid",
                 SyntaxShape::Int,
-                "process id of process that is to be killed",
+                "Process ids of processes that are to be killed.",
             )
-            .rest("rest", SyntaxShape::Int, "rest of processes to kill")
             .switch("force", "forcefully kill the process", Some('f'))
             .switch("quiet", "won't print anything to the console", Some('q'))
             .category(Category::Platform);
@@ -56,80 +50,46 @@ impl Command for Kill {
         call: &Call,
         _input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
-        let pid: i64 = call.req(engine_state, stack, 0)?;
-        let rest: Vec<i64> = call.rest(engine_state, stack, 1)?;
-        let force: bool = call.has_flag("force");
+        let pids: Vec<i64> = call.rest(engine_state, stack, 0)?;
+        let force: bool = call.has_flag(engine_state, stack, "force")?;
         let signal: Option<Spanned<i64>> = call.get_flag(engine_state, stack, "signal")?;
-        let quiet: bool = call.has_flag("quiet");
+        let quiet: bool = call.has_flag(engine_state, stack, "quiet")?;
 
-        let mut cmd = if cfg!(windows) {
-            let mut cmd = CommandSys::new("taskkill");
+        if pids.is_empty() {
+            return Err(ShellError::MissingParameter {
+                param_name: "pid".to_string(),
+                span: call.arguments_span(),
+            });
+        }
 
-            if force {
-                cmd.arg("/F");
-            }
-
-            cmd.arg("/PID");
-            cmd.arg(pid.to_string());
-
-            // each pid must written as `/PID 0` otherwise
-            // taskkill will act as `killall` unix command
-            for id in &rest {
-                cmd.arg("/PID");
-                cmd.arg(id.to_string());
-            }
-
-            cmd
-        } else {
-            let mut cmd = CommandSys::new("kill");
-            if force {
-                if let Some(Spanned {
+        if cfg!(unix)
+            && let (
+                true,
+                Some(Spanned {
                     item: _,
                     span: signal_span,
-                }) = signal
-                {
-                    return Err(ShellError::IncompatibleParameters {
-                        left_message: "force".to_string(),
-                        left_span: call
-                            .get_named_arg("force")
-                            .ok_or_else(|| {
-                                ShellError::GenericError(
-                                    "Flag error".into(),
-                                    "flag force not found".into(),
-                                    Some(call.head),
-                                    None,
-                                    Vec::new(),
-                                )
-                            })?
-                            .span,
-                        right_message: "signal".to_string(),
-                        right_span: span(&[
-                            call.get_named_arg("signal")
-                                .ok_or_else(|| {
-                                    ShellError::GenericError(
-                                        "Flag error".into(),
-                                        "flag signal not found".into(),
-                                        Some(call.head),
-                                        None,
-                                        Vec::new(),
-                                    )
-                                })?
-                                .span,
-                            signal_span,
-                        ]),
-                    });
-                }
-                cmd.arg("-9");
-            } else if let Some(signal_value) = signal {
-                cmd.arg(format!("-{}", signal_value.item));
-            }
-
-            cmd.arg(pid.to_string());
-
-            cmd.args(rest.iter().map(move |id| id.to_string()));
-
-            cmd
+                }),
+            ) = (force, signal)
+        {
+            return Err(ShellError::IncompatibleParameters {
+                left_message: "force".to_string(),
+                left_span: call
+                    .get_flag_span(stack, "force")
+                    .expect("Had flag force, but didn't have span for flag"),
+                right_message: "signal".to_string(),
+                right_span: Span::merge(
+                    call.get_flag_span(stack, "signal")
+                        .expect("Had flag signal, but didn't have span for flag"),
+                    signal_span,
+                ),
+            });
         };
+
+        let mut cmd = build_kill_command(
+            force,
+            pids.iter().copied(),
+            signal.map(|spanned| spanned.item as u32),
+        );
 
         // pipe everything to null
         if quiet {
@@ -138,49 +98,43 @@ impl Command for Kill {
                 .stderr(Stdio::null());
         }
 
-        let output = cmd.output().map_err(|e| {
-            ShellError::GenericError(
-                "failed to execute shell command".into(),
-                e.to_string(),
-                Some(call.head),
-                None,
-                Vec::new(),
-            )
+        let output = cmd.output().map_err(|e| ShellError::GenericError {
+            error: "failed to execute shell command".into(),
+            msg: e.to_string(),
+            span: Some(call.head),
+            help: None,
+            inner: vec![],
         })?;
 
         if !quiet && !output.status.success() {
-            return Err(ShellError::GenericError(
-                "process didn't terminate successfully".into(),
-                String::from_utf8(output.stderr).unwrap_or_default(),
-                Some(call.head),
-                None,
-                Vec::new(),
-            ));
+            return Err(ShellError::GenericError {
+                error: "process didn't terminate successfully".into(),
+                msg: String::from_utf8(output.stderr).unwrap_or_default(),
+                span: Some(call.head),
+                help: None,
+                inner: vec![],
+            });
         }
 
-        let val = String::from(
-            String::from_utf8(output.stdout)
-                .map_err(|e| {
-                    ShellError::GenericError(
-                        "failed to convert output to string".into(),
-                        e.to_string(),
-                        Some(call.head),
-                        None,
-                        Vec::new(),
-                    )
-                })?
-                .trim_end(),
-        );
-        if val.is_empty() {
+        let mut output =
+            String::from_utf8(output.stdout).map_err(|e| ShellError::GenericError {
+                error: "failed to convert output to string".into(),
+                msg: e.to_string(),
+                span: Some(call.head),
+                help: None,
+                inner: vec![],
+            })?;
+
+        output.truncate(output.trim_end().len());
+
+        if output.is_empty() {
             Ok(Value::nothing(call.head).into_pipeline_data())
         } else {
-            Ok(vec![Value::string(val, call.head)]
-                .into_iter()
-                .into_pipeline_data(engine_state.ctrlc.clone()))
+            Ok(Value::string(output, call.head).into_pipeline_data())
         }
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "Kill the pid using the most memory",

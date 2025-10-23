@@ -1,11 +1,4 @@
-use nu_engine::column::get_columns;
-use nu_engine::CallExt;
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{
-    Category, Example, IntoInterruptiblePipelineData, PipelineData, Record, ShellError, Signature,
-    Span, Spanned, SyntaxShape, Type, Value,
-};
+use nu_engine::{column::get_columns, command_prelude::*};
 
 #[derive(Clone)]
 pub struct Transpose;
@@ -27,12 +20,12 @@ impl Command for Transpose {
     fn signature(&self) -> Signature {
         Signature::build("transpose")
             .input_output_types(vec![
-                (Type::Table(vec![]), Type::Any),
-                (Type::Record(vec![]), Type::Table(vec![])),
+                (Type::table(), Type::Any),
+                (Type::record(), Type::table()),
             ])
             .switch(
                 "header-row",
-                "treat the first row as column names",
+                "use the first input column as the table header-row (or keynames when combined with --as-record)",
                 Some('r'),
             )
             .switch(
@@ -59,12 +52,12 @@ impl Command for Transpose {
             .rest(
                 "rest",
                 SyntaxShape::String,
-                "the names to give columns once transposed",
+                "The names to give columns once transposed.",
             )
             .category(Category::Filters)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Transposes the table contents so rows become columns and columns become rows."
     }
 
@@ -82,67 +75,54 @@ impl Command for Transpose {
         transpose(engine_state, stack, call, input)
     }
 
-    fn examples(&self) -> Vec<Example> {
-        let span = Span::test_data();
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "Transposes the table contents with default column names",
                 example: "[[c1 c2]; [1 2]] | transpose",
-                result: Some(Value::list(
-                    vec![
-                        Value::test_record(Record {
-                            cols: vec!["column0".to_string(), "column1".to_string()],
-                            vals: vec![Value::test_string("c1"), Value::test_int(1)],
-                        }),
-                        Value::test_record(Record {
-                            cols: vec!["column0".to_string(), "column1".to_string()],
-                            vals: vec![Value::test_string("c2"), Value::test_int(2)],
-                        }),
-                    ],
-                    span,
-                )),
+                result: Some(Value::test_list(vec![
+                    Value::test_record(record! {
+                        "column0" => Value::test_string("c1"),
+                        "column1" => Value::test_int(1),
+                    }),
+                    Value::test_record(record! {
+                        "column0" =>  Value::test_string("c2"),
+                        "column1" =>  Value::test_int(2),
+                    }),
+                ])),
             },
             Example {
                 description: "Transposes the table contents with specified column names",
                 example: "[[c1 c2]; [1 2]] | transpose key val",
-                result: Some(Value::list(
-                    vec![
-                        Value::test_record(Record {
-                            cols: vec!["key".to_string(), "val".to_string()],
-                            vals: vec![Value::test_string("c1"), Value::test_int(1)],
-                        }),
-                        Value::test_record(Record {
-                            cols: vec!["key".to_string(), "val".to_string()],
-                            vals: vec![Value::test_string("c2"), Value::test_int(2)],
-                        }),
-                    ],
-                    span,
-                )),
+                result: Some(Value::test_list(vec![
+                    Value::test_record(record! {
+                        "key" =>  Value::test_string("c1"),
+                        "val" =>  Value::test_int(1),
+                    }),
+                    Value::test_record(record! {
+                        "key" =>  Value::test_string("c2"),
+                        "val" =>  Value::test_int(2),
+                    }),
+                ])),
             },
             Example {
-                description:
-                    "Transposes the table without column names and specify a new column name",
-                example: "[[c1 c2]; [1 2]] | transpose -i val",
-                result: Some(Value::list(
-                    vec![
-                        Value::test_record(Record {
-                            cols: vec!["val".to_string()],
-                            vals: vec![Value::test_int(1)],
-                        }),
-                        Value::test_record(Record {
-                            cols: vec!["val".to_string()],
-                            vals: vec![Value::test_int(2)],
-                        }),
-                    ],
-                    span,
-                )),
+                description: "Transposes the table without column names and specify a new column name",
+                example: "[[c1 c2]; [1 2]] | transpose --ignore-titles val",
+                result: Some(Value::test_list(vec![
+                    Value::test_record(record! {
+                        "val" => Value::test_int(1),
+                    }),
+                    Value::test_record(record! {
+                        "val" => Value::test_int(2),
+                    }),
+                ])),
             },
             Example {
                 description: "Transfer back to record with -d flag",
-                example: "{c1: 1, c2: 2} | transpose | transpose -i -r -d",
-                result: Some(Value::test_record(Record {
-                    cols: vec!["c1".to_string(), "c2".to_string()],
-                    vals: vec![Value::test_int(1), Value::test_int(2)],
+                example: "{c1: 1, c2: 2} | transpose | transpose --ignore-titles -r -d",
+                result: Some(Value::test_record(record! {
+                    "c1" =>  Value::test_int(1),
+                    "c2" =>  Value::test_int(2),
                 })),
             },
         ]
@@ -156,69 +136,102 @@ pub fn transpose(
     input: PipelineData,
 ) -> Result<PipelineData, ShellError> {
     let name = call.head;
-    let transpose_args = TransposeArgs {
-        header_row: call.has_flag("header-row"),
-        ignore_titles: call.has_flag("ignore-titles"),
-        as_record: call.has_flag("as-record"),
-        keep_last: call.has_flag("keep-last"),
-        keep_all: call.has_flag("keep-all"),
+    let args = TransposeArgs {
+        header_row: call.has_flag(engine_state, stack, "header-row")?,
+        ignore_titles: call.has_flag(engine_state, stack, "ignore-titles")?,
+        as_record: call.has_flag(engine_state, stack, "as-record")?,
+        keep_last: call.has_flag(engine_state, stack, "keep-last")?,
+        keep_all: call.has_flag(engine_state, stack, "keep-all")?,
         rest: call.rest(engine_state, stack, 0)?,
     };
 
-    let ctrlc = engine_state.ctrlc.clone();
+    if !args.rest.is_empty() && args.header_row {
+        return Err(ShellError::IncompatibleParametersSingle {
+            msg: "Can not provide header names and use `--header-row`".into(),
+            span: call.get_flag_span(stack, "header-row").expect("has flag"),
+        });
+    }
+    if !args.header_row && args.keep_all {
+        return Err(ShellError::IncompatibleParametersSingle {
+            msg: "Can only be used with `--header-row`(`-r`)".into(),
+            span: call.get_flag_span(stack, "keep-all").expect("has flag"),
+        });
+    }
+    if !args.header_row && args.keep_last {
+        return Err(ShellError::IncompatibleParametersSingle {
+            msg: "Can only be used with `--header-row`(`-r`)".into(),
+            span: call.get_flag_span(stack, "keep-last").expect("has flag"),
+        });
+    }
+    if args.keep_all && args.keep_last {
+        return Err(ShellError::IncompatibleParameters {
+            left_message: "can't use `--keep-last` at the same time".into(),
+            left_span: call.get_flag_span(stack, "keep-last").expect("has flag"),
+            right_message: "because of `--keep-all`".into(),
+            right_span: call.get_flag_span(stack, "keep-all").expect("has flag"),
+        });
+    }
+
     let metadata = input.metadata();
     let input: Vec<_> = input.into_iter().collect();
-    let args = transpose_args;
+
+    // Ensure error values are propagated and non-record values are rejected
+    for value in input.iter() {
+        match value {
+            Value::Error { .. } => {
+                return Ok(value.clone().into_pipeline_data_with_metadata(metadata));
+            }
+            Value::Record { .. } => {} // go on, this is what we're looking for
+            _ => {
+                return Err(ShellError::OnlySupportsThisInputType {
+                    exp_input_type: "table or record".into(),
+                    wrong_type: "list<any>".into(),
+                    dst_span: call.head,
+                    src_span: value.span(),
+                });
+            }
+        }
+    }
 
     let descs = get_columns(&input);
 
-    let mut headers: Vec<String> = vec![];
-
-    if !args.rest.is_empty() && args.header_row {
-        return Err(ShellError::GenericError(
-            "Can not provide header names and use header row".into(),
-            "using header row".into(),
-            Some(name),
-            None,
-            Vec::new(),
-        ));
-    }
+    let mut headers: Vec<String> = Vec::with_capacity(input.len());
 
     if args.header_row {
-        for i in input.clone() {
-            if let Some(desc) = descs.get(0) {
+        for i in input.iter() {
+            if let Some(desc) = descs.first() {
                 match &i.get_data_by_key(desc) {
                     Some(x) => {
-                        if let Ok(s) = x.as_string() {
-                            headers.push(s.to_string());
+                        if let Ok(s) = x.coerce_string() {
+                            headers.push(s);
                         } else {
-                            return Err(ShellError::GenericError(
-                                "Header row needs string headers".into(),
-                                "used non-string headers".into(),
-                                Some(name),
-                                None,
-                                Vec::new(),
-                            ));
+                            return Err(ShellError::GenericError {
+                                error: "Header row needs string headers".into(),
+                                msg: "used non-string headers".into(),
+                                span: Some(name),
+                                help: None,
+                                inner: vec![],
+                            });
                         }
                     }
                     _ => {
-                        return Err(ShellError::GenericError(
-                            "Header row is incomplete and can't be used".into(),
-                            "using incomplete header row".into(),
-                            Some(name),
-                            None,
-                            Vec::new(),
-                        ));
+                        return Err(ShellError::GenericError {
+                            error: "Header row is incomplete and can't be used".into(),
+                            msg: "using incomplete header row".into(),
+                            span: Some(name),
+                            help: None,
+                            inner: vec![],
+                        });
                     }
                 }
             } else {
-                return Err(ShellError::GenericError(
-                    "Header row is incomplete and can't be used".into(),
-                    "using incomplete header row".into(),
-                    Some(name),
-                    None,
-                    Vec::new(),
-                ));
+                return Err(ShellError::GenericError {
+                    error: "Header row is incomplete and can't be used".into(),
+                    msg: "using incomplete header row".into(),
+                    span: Some(name),
+                    help: None,
+                    inner: vec![],
+                });
             }
         }
     } else {
@@ -231,15 +244,12 @@ pub fn transpose(
         }
     }
 
-    let descs: Vec<_> = if args.header_row {
-        descs.into_iter().skip(1).collect()
-    } else {
-        descs
-    };
-
+    let mut descs = descs.into_iter();
+    if args.header_row {
+        descs.next();
+    }
     let mut result_data = descs
-        .into_iter()
-        .map(move |desc| {
+        .map(|desc| {
             let mut column_num: usize = 0;
             let mut record = Record::new();
 
@@ -251,75 +261,31 @@ pub fn transpose(
                 column_num += 1
             }
 
-            for i in input.clone() {
-                match &i.get_data_by_key(&desc) {
-                    Some(x) => {
-                        if args.keep_all && record.cols.contains(&headers[column_num]) {
-                            let index = record
-                                .cols
-                                .iter()
-                                .position(|y| y == &headers[column_num])
-                                .expect("value is contained.");
-                            let current_span = record.vals[index].span();
-                            let new_val = match &record.vals[index] {
-                                Value::List { vals, .. } => {
-                                    let mut vals = vals.clone();
-                                    vals.push(x.clone());
-                                    Value::list(vals.to_vec(), current_span)
-                                }
-                                v => Value::list(vec![v.clone(), x.clone()], v.span()),
-                            };
-                            record.cols.remove(index);
-                            record.vals.remove(index);
-
-                            record.push(headers[column_num].clone(), new_val);
-                        } else if args.keep_last && record.cols.contains(&headers[column_num]) {
-                            let index = record
-                                .cols
-                                .iter()
-                                .position(|y| y == &headers[column_num])
-                                .expect("value is contained.");
-                            record.cols.remove(index);
-                            record.vals.remove(index);
-                            record.push(headers[column_num].clone(), x.clone());
-                        } else if !record.cols.contains(&headers[column_num]) {
-                            record.push(headers[column_num].clone(), x.clone());
-                        }
+            for i in input.iter() {
+                let x = i
+                    .get_data_by_key(&desc)
+                    .unwrap_or_else(|| Value::nothing(name));
+                match record.get_mut(&headers[column_num]) {
+                    None => {
+                        record.push(headers[column_num].clone(), x);
                     }
-                    _ => {
-                        if args.keep_all && record.cols.contains(&headers[column_num]) {
-                            let index = record
-                                .cols
-                                .iter()
-                                .position(|y| y == &headers[column_num])
-                                .expect("value is contained.");
-                            let current_span = record.vals[index].span();
-                            let new_val = match &record.vals[index] {
+                    Some(val) => {
+                        if args.keep_all {
+                            let current_span = val.span();
+                            match val {
                                 Value::List { vals, .. } => {
-                                    let mut vals = vals.clone();
-                                    vals.push(Value::nothing(name));
-                                    Value::list(vals.to_vec(), current_span)
+                                    vals.push(x);
                                 }
-                                v => Value::list(vec![v.clone(), Value::nothing(name)], v.span()),
+                                v => {
+                                    *v = Value::list(vec![std::mem::take(v), x], current_span);
+                                }
                             };
-                            record.cols.remove(index);
-                            record.vals.remove(index);
-
-                            record.push(headers[column_num].clone(), new_val);
-                        } else if args.keep_last && record.cols.contains(&headers[column_num]) {
-                            let index = record
-                                .cols
-                                .iter()
-                                .position(|y| y == &headers[column_num])
-                                .expect("value is contained.");
-                            record.cols.remove(index);
-                            record.vals.remove(index);
-                            record.push(headers[column_num].clone(), Value::nothing(name));
-                        } else if !record.cols.contains(&headers[column_num]) {
-                            record.push(headers[column_num].clone(), Value::nothing(name));
+                        } else if args.keep_last {
+                            *val = x;
                         }
                     }
                 }
+
                 column_num += 1;
             }
 
@@ -327,14 +293,18 @@ pub fn transpose(
         })
         .collect::<Vec<Value>>();
     if result_data.len() == 1 && args.as_record {
-        Ok(PipelineData::Value(
+        Ok(PipelineData::value(
             result_data
                 .pop()
                 .expect("already check result only contains one item"),
             metadata,
         ))
     } else {
-        Ok(result_data.into_pipeline_data(ctrlc).set_metadata(metadata))
+        Ok(result_data.into_pipeline_data_with_metadata(
+            name,
+            engine_state.signals().clone(),
+            metadata,
+        ))
     }
 }
 

@@ -1,16 +1,11 @@
-use inflector::cases::titlecase::to_title_case;
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{
-    Category, Example, PipelineData, Record, ShellError, Signature, Span, SyntaxShape, Type, Value,
-};
-
 use super::operate;
+use heck::ToTitleCase;
+use nu_engine::command_prelude::*;
 
 #[derive(Clone)]
-pub struct SubCommand;
+pub struct StrTitleCase;
 
-impl Command for SubCommand {
+impl Command for StrTitleCase {
     fn name(&self) -> &str {
         "str title-case"
     }
@@ -23,19 +18,19 @@ impl Command for SubCommand {
                     Type::List(Box::new(Type::String)),
                     Type::List(Box::new(Type::String)),
                 ),
-                (Type::Table(vec![]), Type::Table(vec![])),
-                (Type::Record(vec![]), Type::Record(vec![])),
+                (Type::table(), Type::table()),
+                (Type::record(), Type::record()),
             ])
             .allow_variants_without_examples(true)
             .rest(
                 "rest",
                 SyntaxShape::CellPath,
-                "For a data structure input, convert strings at the given cell paths",
+                "For a data structure input, convert strings at the given cell paths.",
             )
             .category(Category::Strings)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Convert a string to Title Case."
     }
 
@@ -50,10 +45,16 @@ impl Command for SubCommand {
         call: &Call,
         input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
-        operate(engine_state, stack, call, input, &to_title_case)
+        operate(
+            engine_state,
+            stack,
+            call,
+            input,
+            &ToTitleCase::to_title_case,
+        )
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "convert a string to Title Case",
@@ -68,13 +69,10 @@ impl Command for SubCommand {
             Example {
                 description: "convert a column from a table to Title Case",
                 example: r#"[[title, count]; ['nu test', 100]] | str title-case title"#,
-                result: Some(Value::list(
-                    vec![Value::test_record(Record {
-                        cols: vec!["title".to_string(), "count".to_string()],
-                        vals: vec![Value::test_string("Nu Test"), Value::test_int(100)],
-                    })],
-                    Span::test_data(),
-                )),
+                result: Some(Value::test_list(vec![Value::test_record(record! {
+                    "title" =>  Value::test_string("Nu Test"),
+                    "count" =>  Value::test_int(100),
+                })])),
             },
         ]
     }
@@ -88,6 +86,6 @@ mod test {
     fn test_examples() {
         use crate::test_examples;
 
-        test_examples(SubCommand {})
+        test_examples(StrTitleCase {})
     }
 }

@@ -1,11 +1,5 @@
 pub use super::uniq;
-use nu_engine::column::nonexistent_column;
-use nu_engine::CallExt;
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{
-    Category, Example, PipelineData, Record, ShellError, Signature, Span, SyntaxShape, Type, Value,
-};
+use nu_engine::{column::nonexistent_column, command_prelude::*};
 
 #[derive(Clone)]
 pub struct UniqBy;
@@ -18,13 +12,13 @@ impl Command for UniqBy {
     fn signature(&self) -> Signature {
         Signature::build("uniq-by")
             .input_output_types(vec![
-                (Type::Table(vec![]), Type::Table(vec![])),
+                (Type::table(), Type::table()),
                 (
                     Type::List(Box::new(Type::Any)),
                     Type::List(Box::new(Type::Any)),
                 ),
             ])
-            .rest("columns", SyntaxShape::Any, "the column(s) to filter by")
+            .rest("columns", SyntaxShape::Any, "The column(s) to filter by.")
             .switch(
                 "count",
                 "Return a table containing the distinct input values together with their counts",
@@ -49,7 +43,7 @@ impl Command for UniqBy {
             .category(Category::Filters)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Return the distinct values in the input by the given column(s)."
     }
 
@@ -88,27 +82,24 @@ impl Command for UniqBy {
         uniq(engine_state, stack, call, vec, mapper, metadata)
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![Example {
             description: "Get rows from table filtered by column uniqueness ",
             example: "[[fruit count]; [apple 9] [apple 2] [pear 3] [orange 7]] | uniq-by fruit",
-            result: Some(Value::list(
-                vec![
-                    Value::test_record(Record {
-                        cols: vec!["fruit".to_string(), "count".to_string()],
-                        vals: vec![Value::test_string("apple"), Value::test_int(9)],
-                    }),
-                    Value::test_record(Record {
-                        cols: vec!["fruit".to_string(), "count".to_string()],
-                        vals: vec![Value::test_string("pear"), Value::test_int(3)],
-                    }),
-                    Value::test_record(Record {
-                        cols: vec!["fruit".to_string(), "count".to_string()],
-                        vals: vec![Value::test_string("orange"), Value::test_int(7)],
-                    }),
-                ],
-                Span::test_data(),
-            )),
+            result: Some(Value::test_list(vec![
+                Value::test_record(record! {
+                    "fruit" => Value::test_string("apple"),
+                    "count" => Value::test_int(9),
+                }),
+                Value::test_record(record! {
+                    "fruit" => Value::test_string("pear"),
+                    "count" => Value::test_int(3),
+                }),
+                Value::test_record(record! {
+                    "fruit" => Value::test_string("orange"),
+                    "count" => Value::test_int(7),
+                }),
+            ])),
         }]
     }
 }
@@ -119,20 +110,19 @@ fn validate(vec: &[Value], columns: &[String], span: Span) -> Result<(), ShellEr
         let val_span = v.span();
         if let Value::Record { val: record, .. } = &v {
             if columns.is_empty() {
-                // This uses the same format as the 'requires a column name' error in split_by.rs
-                return Err(ShellError::GenericError(
-                    "expected name".into(),
-                    "requires a column name to filter table data".into(),
-                    Some(span),
-                    None,
-                    Vec::new(),
-                ));
+                return Err(ShellError::GenericError {
+                    error: "expected name".into(),
+                    msg: "requires a column name to filter table data".into(),
+                    span: Some(span),
+                    help: None,
+                    inner: vec![],
+                });
             }
 
-            if let Some(nonexistent) = nonexistent_column(columns, &record.cols) {
+            if let Some(nonexistent) = nonexistent_column(columns, record.columns()) {
                 return Err(ShellError::CantFindColumn {
                     col_name: nonexistent,
-                    span,
+                    span: Some(span),
                     src_span: val_span,
                 });
             }

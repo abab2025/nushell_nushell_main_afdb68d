@@ -1,15 +1,13 @@
-use std::borrow::Cow;
-
+use crate::nu_common::{NuColor, NuStyle, NuText, truncate_str};
 use nu_color_config::{Alignment, StyleComputer};
 use nu_protocol::{ShellError, Value};
-use nu_table::{string_width, TextStyle};
+use nu_table::{TextStyle, string_width};
 use ratatui::{
     buffer::Buffer,
     style::{Color, Modifier, Style},
     text::Span,
 };
-
-use crate::nu_common::{truncate_str, NuColor, NuStyle, NuText};
+use std::borrow::Cow;
 
 pub fn set_span(
     buf: &mut Buffer,
@@ -31,11 +29,6 @@ pub fn set_span(
     buf.set_span(x, y, &span, text_width as u16);
 
     text_width as u16
-}
-
-pub fn lookup_tui_color(style_computer: &StyleComputer, key: &str) -> Style {
-    let nu_style = style_computer.compute(key, &Value::nothing(nu_protocol::Span::unknown()));
-    nu_style_to_tui(nu_style)
 }
 
 pub fn nu_style_to_tui(style: NuStyle) -> ratatui::style::Style {
@@ -157,13 +150,13 @@ fn convert_with_precision(val: &str, precision: usize) -> Result<String, ShellEr
     let val_float = match val.trim().parse::<f64>() {
         Ok(f) => f,
         Err(e) => {
-            return Err(ShellError::GenericError(
-                format!("error converting string [{}] to f64", &val),
-                "".to_string(),
-                None,
-                Some(e.to_string()),
-                Vec::new(),
-            ));
+            return Err(ShellError::GenericError {
+                error: format!("error converting string [{}] to f64", &val),
+                msg: "".into(),
+                span: None,
+                help: Some(e.to_string()),
+                inner: vec![],
+            });
         }
     };
     Ok(format!("{val_float:.precision$}"))

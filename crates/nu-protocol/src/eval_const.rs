@@ -1,16 +1,27 @@
+//! Implementation of const-evaluation
+//!
+//! This enables you to assign `const`-constants and execute parse-time code dependent on this.
+//! e.g. `source $my_const`
 use crate::{
-    ast::{
-        eval_operator, Bits, Block, Boolean, Call, Comparison, Expr, Expression, Math, Operator,
-        PipelineElement,
-    },
+    BlockId, Config, HistoryFileFormat, PipelineData, Record, ShellError, Span, Value, VarId,
+    ast::{Assignment, Block, Call, Expr, Expression, ExternalArgument},
+    debugger::{DebugContext, WithoutDebug},
     engine::{EngineState, StateWorkingSet},
-    record, HistoryFileFormat, PipelineData, Range, Record, ShellError, Span, Value,
+    eval_base::Eval,
+    record,
 };
 use nu_system::os_info::{get_kernel_version, get_os_arch, get_os_family, get_os_name};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-pub fn create_nu_constant(engine_state: &EngineState, span: Span) -> Result<Value, ShellError> {
+/// Create a Value for `$nu`.
+// Note: When adding new constants to $nu, please update the doc at https://nushell.sh/book/special_variables.html
+// or at least add a TODO/reminder issue in nushell.github.io so we don't lose track of it.
+pub(crate) fn create_nu_constant(engine_state: &EngineState, span: Span) -> Value {
     fn canonicalize_path(engine_state: &EngineState, path: &Path) -> PathBuf {
+        #[allow(deprecated)]
         let cwd = engine_state.current_work_dir();
 
         if path.exists() {
@@ -25,17 +36,17 @@ pub fn create_nu_constant(engine_state: &EngineState, span: Span) -> Result<Valu
 
     let mut record = Record::new();
 
+    let config_path = match nu_path::nu_config_dir() {
+        Some(path) => Ok(canonicalize_path(engine_state, path.as_ref())),
+        None => Err(Value::error(ShellError::ConfigDirNotFound { span }, span)),
+    };
+
     record.push(
         "default-config-dir",
-        if let Some(mut path) = nu_path::config_dir() {
-            path.push("nushell");
-            Value::string(path.to_string_lossy(), span)
-        } else {
-            Value::error(
-                ShellError::IOError("Could not get config directory".into()),
-                span,
-            )
-        },
+        config_path.as_ref().map_or_else(
+            |e| e.clone(),
+            |path| Value::string(path.to_string_lossy(), span),
+        ),
     );
 
     record.push(
@@ -43,14 +54,14 @@ pub fn create_nu_constant(engine_state: &EngineState, span: Span) -> Result<Valu
         if let Some(path) = engine_state.get_config_path("config-path") {
             let canon_config_path = canonicalize_path(engine_state, path);
             Value::string(canon_config_path.to_string_lossy(), span)
-        } else if let Some(mut path) = nu_path::config_dir() {
-            path.push("nushell");
-            path.push("config.nu");
-            Value::string(path.to_string_lossy(), span)
         } else {
-            Value::error(
-                ShellError::IOError("Could not get config directory".into()),
-                span,
+            config_path.clone().map_or_else(
+                |e| e,
+                |mut path| {
+                    path.push("config.nu");
+                    let canon_config_path = canonicalize_path(engine_state, &path);
+                    Value::string(canon_config_path.to_string_lossy(), span)
+                },
             )
         },
     );
@@ -60,71 +71,66 @@ pub fn create_nu_constant(engine_state: &EngineState, span: Span) -> Result<Valu
         if let Some(path) = engine_state.get_config_path("env-path") {
             let canon_env_path = canonicalize_path(engine_state, path);
             Value::string(canon_env_path.to_string_lossy(), span)
-        } else if let Some(mut path) = nu_path::config_dir() {
-            path.push("nushell");
-            path.push("env.nu");
-            Value::string(path.to_string_lossy(), span)
         } else {
-            Value::error(
-                ShellError::IOError("Could not find environment path".into()),
-                span,
+            config_path.clone().map_or_else(
+                |e| e,
+                |mut path| {
+                    path.push("env.nu");
+                    let canon_env_path = canonicalize_path(engine_state, &path);
+                    Value::string(canon_env_path.to_string_lossy(), span)
+                },
             )
         },
     );
 
     record.push(
         "history-path",
-        if let Some(mut path) = nu_path::config_dir() {
-            path.push("nushell");
-            match engine_state.config.history_file_format {
-                HistoryFileFormat::Sqlite => {
-                    path.push("history.sqlite3");
+        config_path.clone().map_or_else(
+            |e| e,
+            |mut path| {
+                match engine_state.config.history.file_format {
+                    #[cfg(feature = "sqlite")]
+                    HistoryFileFormat::Sqlite => {
+                        path.push("history.sqlite3");
+                    }
+                    HistoryFileFormat::Plaintext => {
+                        path.push("history.txt");
+                    }
                 }
-                HistoryFileFormat::PlainText => {
-                    path.push("history.txt");
-                }
-            }
-            let canon_hist_path = canonicalize_path(engine_state, &path);
-            Value::string(canon_hist_path.to_string_lossy(), span)
-        } else {
-            Value::error(
-                ShellError::IOError("Could not find history path".into()),
-                span,
-            )
-        },
+                let canon_hist_path = canonicalize_path(engine_state, &path);
+                Value::string(canon_hist_path.to_string_lossy(), span)
+            },
+        ),
     );
 
     record.push(
         "loginshell-path",
-        if let Some(mut path) = nu_path::config_dir() {
-            path.push("nushell");
-            path.push("login.nu");
-            let canon_login_path = canonicalize_path(engine_state, &path);
-            Value::string(canon_login_path.to_string_lossy(), span)
-        } else {
-            Value::error(
-                ShellError::IOError("Could not find login shell path".into()),
-                span,
-            )
-        },
+        config_path.clone().map_or_else(
+            |e| e,
+            |mut path| {
+                path.push("login.nu");
+                let canon_login_path = canonicalize_path(engine_state, &path);
+                Value::string(canon_login_path.to_string_lossy(), span)
+            },
+        ),
     );
 
     #[cfg(feature = "plugin")]
     {
         record.push(
             "plugin-path",
-            if let Some(path) = &engine_state.plugin_signatures {
+            if let Some(path) = &engine_state.plugin_path {
                 let canon_plugin_path = canonicalize_path(engine_state, path);
                 Value::string(canon_plugin_path.to_string_lossy(), span)
-            } else if let Some(mut plugin_path) = nu_path::config_dir() {
-                // If there are no signatures, we should still populate the plugin path
-                plugin_path.push("nushell");
-                plugin_path.push("plugin.nu");
-                Value::string(plugin_path.to_string_lossy(), span)
             } else {
-                Value::error(
-                    ShellError::IOError("Could not get plugin signature location".into()),
-                    span,
+                // If there are no signatures, we should still populate the plugin path
+                config_path.clone().map_or_else(
+                    |e| e,
+                    |mut path| {
+                        path.push("plugin.msgpackz");
+                        let canonical_plugin_path = canonicalize_path(engine_state, &path);
+                        Value::string(canonical_plugin_path.to_string_lossy(), span)
+                    },
                 )
             },
         );
@@ -133,11 +139,82 @@ pub fn create_nu_constant(engine_state: &EngineState, span: Span) -> Result<Valu
     record.push(
         "home-path",
         if let Some(path) = nu_path::home_dir() {
-            let canon_home_path = canonicalize_path(engine_state, &path);
+            let canon_home_path = canonicalize_path(engine_state, path.as_ref());
             Value::string(canon_home_path.to_string_lossy(), span)
         } else {
-            Value::error(ShellError::IOError("Could not get home path".into()), span)
+            Value::error(
+                ShellError::GenericError {
+                    error: "setting $nu.home-path failed".into(),
+                    msg: "Could not get home path".into(),
+                    span: Some(span),
+                    help: None,
+                    inner: vec![],
+                },
+                span,
+            )
         },
+    );
+
+    record.push(
+        "data-dir",
+        if let Some(path) = nu_path::data_dir() {
+            let mut canon_data_path = canonicalize_path(engine_state, path.as_ref());
+            canon_data_path.push("nushell");
+            Value::string(canon_data_path.to_string_lossy(), span)
+        } else {
+            Value::error(
+                ShellError::GenericError {
+                    error: "setting $nu.data-dir failed".into(),
+                    msg: "Could not get data path".into(),
+                    span: Some(span),
+                    help: None,
+                    inner: vec![],
+                },
+                span,
+            )
+        },
+    );
+
+    record.push(
+        "cache-dir",
+        if let Some(path) = nu_path::cache_dir() {
+            let mut canon_cache_path = canonicalize_path(engine_state, path.as_ref());
+            canon_cache_path.push("nushell");
+            Value::string(canon_cache_path.to_string_lossy(), span)
+        } else {
+            Value::error(
+                ShellError::GenericError {
+                    error: "setting $nu.cache-dir failed".into(),
+                    msg: "Could not get cache path".into(),
+                    span: Some(span),
+                    help: None,
+                    inner: vec![],
+                },
+                span,
+            )
+        },
+    );
+
+    record.push(
+        "vendor-autoload-dirs",
+        Value::list(
+            get_vendor_autoload_dirs(engine_state)
+                .iter()
+                .map(|path| Value::string(path.to_string_lossy(), span))
+                .collect(),
+            span,
+        ),
+    );
+
+    record.push(
+        "user-autoload-dirs",
+        Value::list(
+            get_user_autoload_dirs(engine_state)
+                .iter()
+                .map(|path| Value::string(path.to_string_lossy(), span))
+                .collect(),
+            span,
+        ),
     );
 
     record.push("temp-path", {
@@ -173,18 +250,121 @@ pub fn create_nu_constant(engine_state: &EngineState, span: Span) -> Result<Valu
     record.push("is-login", Value::bool(engine_state.is_login, span));
 
     record.push(
+        "history-enabled",
+        Value::bool(engine_state.history_enabled, span),
+    );
+
+    record.push(
         "current-exe",
         if let Ok(current_exe) = std::env::current_exe() {
             Value::string(current_exe.to_string_lossy(), span)
         } else {
             Value::error(
-                ShellError::IOError("Could not get current executable path".to_string()),
+                ShellError::GenericError {
+                    error: "setting $nu.current-exe failed".into(),
+                    msg: "Could not get current executable path".into(),
+                    span: Some(span),
+                    help: None,
+                    inner: vec![],
+                },
                 span,
             )
         },
     );
 
-    Ok(Value::record(record, span))
+    record.push("is-lsp", Value::bool(engine_state.is_lsp, span));
+
+    Value::record(record, span)
+}
+
+pub fn get_vendor_autoload_dirs(_engine_state: &EngineState) -> Vec<PathBuf> {
+    // load order for autoload dirs
+    // /Library/Application Support/nushell/vendor/autoload on macOS
+    // <dir>/nushell/vendor/autoload for every dir in XDG_DATA_DIRS in reverse order on platforms other than windows. If XDG_DATA_DIRS is not set, it falls back to <PREFIX>/share if PREFIX ends in local, or <PREFIX>/local/share:<PREFIX>/share otherwise. If PREFIX is not set, fall back to /usr/local/share:/usr/share.
+    // %ProgramData%\nushell\vendor\autoload on windows
+    // NU_VENDOR_AUTOLOAD_DIR from compile time, if env var is set at compile time
+    // <$nu.data_dir>/vendor/autoload
+    // NU_VENDOR_AUTOLOAD_DIR at runtime, if env var is set
+
+    let into_autoload_path_fn = |mut path: PathBuf| {
+        path.push("nushell");
+        path.push("vendor");
+        path.push("autoload");
+        path
+    };
+
+    let mut dirs = Vec::new();
+
+    let mut append_fn = |path: PathBuf| {
+        if !dirs.contains(&path) {
+            dirs.push(path)
+        }
+    };
+
+    #[cfg(target_os = "macos")]
+    std::iter::once("/Library/Application Support")
+        .map(PathBuf::from)
+        .map(into_autoload_path_fn)
+        .for_each(&mut append_fn);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        std::env::var_os("XDG_DATA_DIRS")
+            .or_else(|| {
+                option_env!("PREFIX").map(|prefix| {
+                    if prefix.ends_with("local") {
+                        std::ffi::OsString::from(format!("{prefix}/share"))
+                    } else {
+                        std::ffi::OsString::from(format!("{prefix}/local/share:{prefix}/share"))
+                    }
+                })
+            })
+            .unwrap_or_else(|| std::ffi::OsString::from("/usr/local/share/:/usr/share/"))
+            .as_encoded_bytes()
+            .split(|b| *b == b':')
+            .map(|split| into_autoload_path_fn(PathBuf::from(std::ffi::OsStr::from_bytes(split))))
+            .rev()
+            .for_each(&mut append_fn);
+    }
+
+    #[cfg(target_os = "windows")]
+    dirs_sys::known_folder(windows_sys::Win32::UI::Shell::FOLDERID_ProgramData)
+        .into_iter()
+        .map(into_autoload_path_fn)
+        .for_each(&mut append_fn);
+
+    if let Some(path) = option_env!("NU_VENDOR_AUTOLOAD_DIR") {
+        append_fn(PathBuf::from(path));
+    }
+
+    if let Some(data_dir) = nu_path::data_dir() {
+        append_fn(into_autoload_path_fn(PathBuf::from(data_dir)));
+    }
+
+    if let Some(path) = std::env::var_os("NU_VENDOR_AUTOLOAD_DIR") {
+        append_fn(PathBuf::from(path));
+    }
+
+    dirs
+}
+
+pub fn get_user_autoload_dirs(_engine_state: &EngineState) -> Vec<PathBuf> {
+    // User autoload directories - Currently just `autoload` in the default
+    // configuration directory
+    let mut dirs = Vec::new();
+
+    let mut append_fn = |path: PathBuf| {
+        if !dirs.contains(&path) {
+            dirs.push(path)
+        }
+    };
+
+    if let Some(config_dir) = nu_path::nu_config_dir() {
+        append_fn(config_dir.join("autoload").into());
+    }
+
+    dirs
 }
 
 fn eval_const_call(
@@ -195,16 +375,16 @@ fn eval_const_call(
     let decl = working_set.get_decl(call.decl_id);
 
     if !decl.is_const() {
-        return Err(ShellError::NotAConstCommand(call.head));
+        return Err(ShellError::NotAConstCommand { span: call.head });
     }
 
     if !decl.is_known_external() && call.named_iter().any(|(flag, _, _)| flag.item == "help") {
         // It would require re-implementing get_full_help() for const evaluation. Assuming that
         // getting help messages at parse-time is rare enough, we can simply disallow it.
-        return Err(ShellError::NotAConstHelp(call.head));
+        return Err(ShellError::NotAConstHelp { span: call.head });
     }
 
-    decl.run_const(working_set, call, input)
+    decl.run_const(working_set, &call.into(), input)
 }
 
 pub fn eval_const_subexpression(
@@ -215,11 +395,11 @@ pub fn eval_const_subexpression(
 ) -> Result<PipelineData, ShellError> {
     for pipeline in block.pipelines.iter() {
         for element in pipeline.elements.iter() {
-            let PipelineElement::Expression(_, expr) = element else {
-                return Err(ShellError::NotAConstant(span));
-            };
+            if element.redirection.is_some() {
+                return Err(ShellError::NotAConstant { span });
+            }
 
-            input = eval_constant_with_input(working_set, expr, input)?
+            input = eval_constant_with_input(working_set, &element.expr, input)?
         }
     }
 
@@ -235,241 +415,134 @@ pub fn eval_constant_with_input(
         Expr::Call(call) => eval_const_call(working_set, call, input),
         Expr::Subexpression(block_id) => {
             let block = working_set.get_block(*block_id);
-            eval_const_subexpression(working_set, block, input, expr.span)
+            eval_const_subexpression(working_set, block, input, expr.span(&working_set))
         }
-        _ => eval_constant(working_set, expr).map(|v| PipelineData::Value(v, None)),
+        _ => eval_constant(working_set, expr).map(|v| PipelineData::value(v, None)),
     }
 }
 
 /// Evaluate a constant value at parse time
-///
-/// Based off eval_expression() in the engine
 pub fn eval_constant(
     working_set: &StateWorkingSet,
     expr: &Expression,
 ) -> Result<Value, ShellError> {
-    match &expr.expr {
-        Expr::Bool(b) => Ok(Value::bool(*b, expr.span)),
-        Expr::Int(i) => Ok(Value::int(*i, expr.span)),
-        Expr::Float(f) => Ok(Value::float(*f, expr.span)),
-        Expr::Binary(b) => Ok(Value::binary(b.clone(), expr.span)),
-        Expr::Filepath(path) => Ok(Value::string(path.clone(), expr.span)),
-        Expr::Var(var_id) => match working_set.get_variable(*var_id).const_val.as_ref() {
-            Some(val) => Ok(val.clone()),
-            None => Err(ShellError::NotAConstant(expr.span)),
-        },
-        Expr::CellPath(cell_path) => Ok(Value::cell_path(cell_path.clone(), expr.span)),
-        Expr::FullCellPath(cell_path) => {
-            let value = eval_constant(working_set, &cell_path.head)?;
-
-            match value.follow_cell_path(&cell_path.tail, false) {
-                Ok(val) => Ok(val),
-                // TODO: Better error conversion
-                Err(shell_error) => Err(ShellError::GenericError(
-                    "Error when following cell path".to_string(),
-                    format!("{shell_error:?}"),
-                    Some(expr.span),
-                    None,
-                    vec![],
-                )),
-            }
-        }
-        Expr::DateTime(dt) => Ok(Value::date(*dt, expr.span)),
-        Expr::List(x) => {
-            let mut output = vec![];
-            for expr in x {
-                output.push(eval_constant(working_set, expr)?);
-            }
-            Ok(Value::list(output, expr.span))
-        }
-        Expr::Record(fields) => {
-            let mut record = Record::new();
-            for (col, val) in fields {
-                // avoid duplicate cols.
-                let col_name = value_as_string(eval_constant(working_set, col)?, expr.span)?;
-                let pos = record.cols.iter().position(|c| c == &col_name);
-                match pos {
-                    Some(index) => {
-                        record.vals[index] = eval_constant(working_set, val)?;
-                    }
-                    None => {
-                        record.push(col_name, eval_constant(working_set, val)?);
-                    }
-                }
-            }
-
-            Ok(Value::record(record, expr.span))
-        }
-        Expr::Table(headers, vals) => {
-            let mut output_headers = vec![];
-            for expr in headers {
-                output_headers.push(value_as_string(
-                    eval_constant(working_set, expr)?,
-                    expr.span,
-                )?);
-            }
-
-            let mut output_rows = vec![];
-            for val in vals {
-                let mut row = vec![];
-                for expr in val {
-                    row.push(eval_constant(working_set, expr)?);
-                }
-                output_rows.push(Value::record(
-                    Record {
-                        cols: output_headers.clone(),
-                        vals: row,
-                    },
-                    expr.span,
-                ));
-            }
-            Ok(Value::list(output_rows, expr.span))
-        }
-        Expr::Keyword(_, _, expr) => eval_constant(working_set, expr),
-        Expr::String(s) => Ok(Value::string(s.clone(), expr.span)),
-        Expr::Nothing => Ok(Value::nothing(expr.span)),
-        Expr::ValueWithUnit(expr, unit) => {
-            if let Ok(Value::Int { val, .. }) = eval_constant(working_set, expr) {
-                unit.item.to_value(val, unit.span)
-            } else {
-                Err(ShellError::NotAConstant(expr.span))
-            }
-        }
-        Expr::Call(call) => {
-            Ok(eval_const_call(working_set, call, PipelineData::empty())?.into_value(expr.span))
-        }
-        Expr::Subexpression(block_id) => {
-            let block = working_set.get_block(*block_id);
-            Ok(
-                eval_const_subexpression(working_set, block, PipelineData::empty(), expr.span)?
-                    .into_value(expr.span),
-            )
-        }
-        Expr::Range(from, next, to, operator) => {
-            let from = if let Some(f) = from {
-                eval_constant(working_set, f)?
-            } else {
-                Value::Nothing {
-                    internal_span: expr.span,
-                }
-            };
-
-            let next = if let Some(s) = next {
-                eval_constant(working_set, s)?
-            } else {
-                Value::Nothing {
-                    internal_span: expr.span,
-                }
-            };
-
-            let to = if let Some(t) = to {
-                eval_constant(working_set, t)?
-            } else {
-                Value::Nothing {
-                    internal_span: expr.span,
-                }
-            };
-            Ok(Value::Range {
-                val: Box::new(Range::new(expr.span, from, next, to, operator)?),
-                internal_span: expr.span,
-            })
-        }
-        Expr::UnaryNot(expr) => {
-            let lhs = eval_constant(working_set, expr)?;
-            match lhs {
-                Value::Bool { val, .. } => Ok(Value::bool(!val, expr.span)),
-                _ => Err(ShellError::TypeMismatch {
-                    err_message: "bool".to_string(),
-                    span: expr.span,
-                }),
-            }
-        }
-        Expr::BinaryOp(lhs, op, rhs) => {
-            let op_span = op.span;
-            let op = eval_operator(op)?;
-
-            match op {
-                Operator::Boolean(boolean) => {
-                    let lhs = eval_constant(working_set, lhs)?;
-                    match boolean {
-                        Boolean::And => {
-                            if lhs.is_false() {
-                                Ok(Value::bool(false, expr.span))
-                            } else {
-                                let rhs = eval_constant(working_set, rhs)?;
-                                lhs.and(op_span, &rhs, expr.span)
-                            }
-                        }
-                        Boolean::Or => {
-                            if lhs.is_true() {
-                                Ok(Value::bool(true, expr.span))
-                            } else {
-                                let rhs = eval_constant(working_set, rhs)?;
-                                lhs.or(op_span, &rhs, expr.span)
-                            }
-                        }
-                        Boolean::Xor => {
-                            let rhs = eval_constant(working_set, rhs)?;
-                            lhs.xor(op_span, &rhs, expr.span)
-                        }
-                    }
-                }
-                Operator::Math(math) => {
-                    let lhs = eval_constant(working_set, lhs)?;
-                    let rhs = eval_constant(working_set, rhs)?;
-
-                    match math {
-                        Math::Plus => lhs.add(op_span, &rhs, expr.span),
-                        Math::Minus => lhs.sub(op_span, &rhs, expr.span),
-                        Math::Multiply => lhs.mul(op_span, &rhs, expr.span),
-                        Math::Divide => lhs.div(op_span, &rhs, expr.span),
-                        Math::Append => lhs.append(op_span, &rhs, expr.span),
-                        Math::Modulo => lhs.modulo(op_span, &rhs, expr.span),
-                        Math::FloorDivision => lhs.floor_div(op_span, &rhs, expr.span),
-                        Math::Pow => lhs.pow(op_span, &rhs, expr.span),
-                    }
-                }
-                Operator::Comparison(comparison) => {
-                    let lhs = eval_constant(working_set, lhs)?;
-                    let rhs = eval_constant(working_set, rhs)?;
-                    match comparison {
-                        Comparison::LessThan => lhs.lt(op_span, &rhs, expr.span),
-                        Comparison::LessThanOrEqual => lhs.lte(op_span, &rhs, expr.span),
-                        Comparison::GreaterThan => lhs.gt(op_span, &rhs, expr.span),
-                        Comparison::GreaterThanOrEqual => lhs.gte(op_span, &rhs, expr.span),
-                        Comparison::Equal => lhs.eq(op_span, &rhs, expr.span),
-                        Comparison::NotEqual => lhs.ne(op_span, &rhs, expr.span),
-                        Comparison::In => lhs.r#in(op_span, &rhs, expr.span),
-                        Comparison::NotIn => lhs.not_in(op_span, &rhs, expr.span),
-                        Comparison::StartsWith => lhs.starts_with(op_span, &rhs, expr.span),
-                        Comparison::EndsWith => lhs.ends_with(op_span, &rhs, expr.span),
-                        // RegEx comparison is not a constant
-                        _ => Err(ShellError::NotAConstant(expr.span)),
-                    }
-                }
-                Operator::Bits(bits) => {
-                    let lhs = eval_constant(working_set, lhs)?;
-                    let rhs = eval_constant(working_set, rhs)?;
-                    match bits {
-                        Bits::BitAnd => lhs.bit_and(op_span, &rhs, expr.span),
-                        Bits::BitOr => lhs.bit_or(op_span, &rhs, expr.span),
-                        Bits::BitXor => lhs.bit_xor(op_span, &rhs, expr.span),
-                        Bits::ShiftLeft => lhs.bit_shl(op_span, &rhs, expr.span),
-                        Bits::ShiftRight => lhs.bit_shr(op_span, &rhs, expr.span),
-                    }
-                }
-                Operator::Assignment(_) => Err(ShellError::NotAConstant(expr.span)),
-            }
-        }
-        Expr::Block(block_id) => Ok(Value::block(*block_id, expr.span)),
-        _ => Err(ShellError::NotAConstant(expr.span)),
-    }
+    // TODO: Allow debugging const eval
+    <EvalConst as Eval>::eval::<WithoutDebug>(working_set, &mut (), expr)
 }
 
-/// Get the value as a string
-pub fn value_as_string(value: Value, span: Span) -> Result<String, ShellError> {
-    match value {
-        Value::String { val, .. } => Ok(val),
-        _ => Err(ShellError::NotAConstant(span)),
+struct EvalConst;
+
+impl Eval for EvalConst {
+    type State<'a> = &'a StateWorkingSet<'a>;
+
+    type MutState = ();
+
+    fn get_config(state: Self::State<'_>, _: &mut ()) -> Arc<Config> {
+        state.get_config().clone()
+    }
+
+    fn eval_var(
+        working_set: &StateWorkingSet,
+        _: &mut (),
+        var_id: VarId,
+        span: Span,
+    ) -> Result<Value, ShellError> {
+        match working_set.get_variable(var_id).const_val.as_ref() {
+            Some(val) => Ok(val.clone()),
+            None => Err(ShellError::NotAConstant { span }),
+        }
+    }
+
+    fn eval_call<D: DebugContext>(
+        working_set: &StateWorkingSet,
+        _: &mut (),
+        call: &Call,
+        span: Span,
+    ) -> Result<Value, ShellError> {
+        // TODO: Allow debugging const eval
+        // TODO: eval.rs uses call.head for the span rather than expr.span
+        eval_const_call(working_set, call, PipelineData::empty())?.into_value(span)
+    }
+
+    fn eval_external_call(
+        _: &StateWorkingSet,
+        _: &mut (),
+        _: &Expression,
+        _: &[ExternalArgument],
+        span: Span,
+    ) -> Result<Value, ShellError> {
+        // TODO: It may be more helpful to give not_a_const_command error
+        Err(ShellError::NotAConstant { span })
+    }
+
+    fn eval_collect<D: DebugContext>(
+        _: &StateWorkingSet,
+        _: &mut (),
+        _var_id: VarId,
+        expr: &Expression,
+    ) -> Result<Value, ShellError> {
+        Err(ShellError::NotAConstant { span: expr.span })
+    }
+
+    fn eval_subexpression<D: DebugContext>(
+        working_set: &StateWorkingSet,
+        _: &mut (),
+        block_id: BlockId,
+        span: Span,
+    ) -> Result<Value, ShellError> {
+        // If parsing errors exist in the subexpression, don't bother to evaluate it.
+        if working_set
+            .parse_errors
+            .iter()
+            .any(|error| span.contains_span(error.span()))
+        {
+            return Err(ShellError::ParseErrorInConstant { span });
+        }
+        // TODO: Allow debugging const eval
+        let block = working_set.get_block(block_id);
+        eval_const_subexpression(working_set, block, PipelineData::empty(), span)?.into_value(span)
+    }
+
+    fn regex_match(
+        _: &StateWorkingSet,
+        _op_span: Span,
+        _: &Value,
+        _: &Value,
+        _: bool,
+        expr_span: Span,
+    ) -> Result<Value, ShellError> {
+        Err(ShellError::NotAConstant { span: expr_span })
+    }
+
+    fn eval_assignment<D: DebugContext>(
+        _: &StateWorkingSet,
+        _: &mut (),
+        _: &Expression,
+        _: &Expression,
+        _: Assignment,
+        _op_span: Span,
+        expr_span: Span,
+    ) -> Result<Value, ShellError> {
+        // TODO: Allow debugging const eval
+        Err(ShellError::NotAConstant { span: expr_span })
+    }
+
+    fn eval_row_condition_or_closure(
+        _: &StateWorkingSet,
+        _: &mut (),
+        _: BlockId,
+        span: Span,
+    ) -> Result<Value, ShellError> {
+        Err(ShellError::NotAConstant { span })
+    }
+
+    fn eval_overlay(_: &StateWorkingSet, span: Span) -> Result<Value, ShellError> {
+        Err(ShellError::NotAConstant { span })
+    }
+
+    fn unreachable(working_set: &StateWorkingSet, expr: &Expression) -> Result<Value, ShellError> {
+        Err(ShellError::NotAConstant {
+            span: expr.span(&working_set),
+        })
     }
 }
