@@ -1,11 +1,10 @@
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{Category, Example, PipelineData, ShellError, Signature, Span, Type, Value};
+use crate::math::utils::ensure_bounded;
+use nu_engine::command_prelude::*;
 
 #[derive(Clone)]
-pub struct SubCommand;
+pub struct MathSqrt;
 
-impl Command for SubCommand {
+impl Command for MathSqrt {
     fn name(&self) -> &str {
         "math sqrt"
     }
@@ -13,22 +12,27 @@ impl Command for SubCommand {
     fn signature(&self) -> Signature {
         Signature::build("math sqrt")
             .input_output_types(vec![
-                (Type::Number, Type::Number),
+                (Type::Number, Type::Float),
                 (
                     Type::List(Box::new(Type::Number)),
-                    Type::List(Box::new(Type::Number)),
+                    Type::List(Box::new(Type::Float)),
                 ),
+                (Type::Range, Type::List(Box::new(Type::Number))),
             ])
             .allow_variants_without_examples(true)
             .category(Category::Math)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Returns the square root of the input number."
     }
 
     fn search_terms(&self) -> Vec<&str> {
         vec!["square", "root"]
+    }
+
+    fn is_const(&self) -> bool {
+        true
     }
 
     fn run(
@@ -40,21 +44,43 @@ impl Command for SubCommand {
     ) -> Result<PipelineData, ShellError> {
         let head = call.head;
         // This doesn't match explicit nulls
-        if matches!(input, PipelineData::Empty) {
+        if let PipelineData::Empty = input {
             return Err(ShellError::PipelineEmpty { dst_span: head });
+        }
+        if let PipelineData::Value(ref v @ Value::Range { ref val, .. }, ..) = input {
+            let span = v.span();
+            ensure_bounded(val, span, head)?;
+        }
+        input.map(move |value| operate(value, head), engine_state.signals())
+    }
+
+    fn run_const(
+        &self,
+        working_set: &StateWorkingSet,
+        call: &Call,
+        input: PipelineData,
+    ) -> Result<PipelineData, ShellError> {
+        let head = call.head;
+        // This doesn't match explicit nulls
+        if let PipelineData::Empty = input {
+            return Err(ShellError::PipelineEmpty { dst_span: head });
+        }
+        if let PipelineData::Value(ref v @ Value::Range { ref val, .. }, ..) = input {
+            let span = v.span();
+            ensure_bounded(val, span, head)?;
         }
         input.map(
             move |value| operate(value, head),
-            engine_state.ctrlc.clone(),
+            working_set.permanent().signals(),
         )
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![Example {
             description: "Compute the square root of each number in a list",
             example: "[9 16] | math sqrt",
             result: Some(Value::list(
-                vec![Value::test_int(3), Value::test_int(4)],
+                vec![Value::test_float(3.0), Value::test_float(4.0)],
                 Span::test_data(),
             )),
         }]
@@ -93,12 +119,12 @@ fn operate(value: Value, head: Span) -> Value {
 
 fn error_negative_sqrt(head: Span, span: Span) -> Value {
     Value::error(
-        ShellError::UnsupportedInput(
-            String::from("Can't square root a negative number"),
-            "value originates from here".into(),
-            head,
-            span,
-        ),
+        ShellError::UnsupportedInput {
+            msg: String::from("Can't square root a negative number"),
+            input: "value originates from here".into(),
+            msg_span: head,
+            input_span: span,
+        },
         span,
     )
 }
@@ -111,6 +137,6 @@ mod test {
     fn test_examples() {
         use crate::test_examples;
 
-        test_examples(SubCommand {})
+        test_examples(MathSqrt {})
     }
 }

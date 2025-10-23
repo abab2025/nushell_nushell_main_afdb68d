@@ -1,12 +1,5 @@
-use nu_engine::CallExt;
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{
-    Category, Example, IntoPipelineData, PipelineData, Record, ShellError, Signature, Span,
-    SyntaxShape, Type, Value,
-};
-
-use super::{horizontal_rotate_value, HorizontalDirection};
+use super::{HorizontalDirection, horizontal_rotate_value};
+use nu_engine::command_prelude::*;
 
 #[derive(Clone)]
 pub struct RollLeft;
@@ -23,8 +16,8 @@ impl Command for RollLeft {
     fn signature(&self) -> Signature {
         Signature::build(self.name())
             .input_output_types(vec![
-                (Type::Record(vec![]), Type::Record(vec![])),
-                (Type::Table(vec![]), Type::Table(vec![])),
+                (Type::record(), Type::record()),
+                (Type::table(), Type::table()),
             ])
             .named(
                 "by",
@@ -40,55 +33,52 @@ impl Command for RollLeft {
             .category(Category::Filters)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Roll record or table columns left."
     }
 
-    fn examples(&self) -> Vec<Example> {
-        let columns = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        let rotated_columns = vec!["b".to_string(), "c".to_string(), "a".to_string()];
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "Rolls columns of a record to the left",
                 example: "{a:1 b:2 c:3} | roll left",
-                result: Some(Value::test_record(Record {
-                    cols: rotated_columns.clone(),
-                    vals: vec![Value::test_int(2), Value::test_int(3), Value::test_int(1)],
+                result: Some(Value::test_record(record! {
+                    "b" => Value::test_int(2),
+                    "c" => Value::test_int(3),
+                    "a" => Value::test_int(1),
                 })),
             },
             Example {
                 description: "Rolls columns of a table to the left",
                 example: "[[a b c]; [1 2 3] [4 5 6]] | roll left",
-                result: Some(Value::list(
-                    vec![
-                        Value::test_record(Record {
-                            cols: rotated_columns.clone(),
-                            vals: vec![Value::test_int(2), Value::test_int(3), Value::test_int(1)],
-                        }),
-                        Value::test_record(Record {
-                            cols: rotated_columns,
-                            vals: vec![Value::test_int(5), Value::test_int(6), Value::test_int(4)],
-                        }),
-                    ],
-                    Span::test_data(),
-                )),
+                result: Some(Value::test_list(vec![
+                    Value::test_record(record! {
+                        "b" => Value::test_int(2),
+                        "c" => Value::test_int(3),
+                        "a" => Value::test_int(1),
+                    }),
+                    Value::test_record(record! {
+                        "b" => Value::test_int(5),
+                        "c" => Value::test_int(6),
+                        "a" => Value::test_int(4),
+                    }),
+                ])),
             },
             Example {
                 description: "Rolls columns to the left without changing column names",
                 example: "[[a b c]; [1 2 3] [4 5 6]] | roll left --cells-only",
-                result: Some(Value::list(
-                    vec![
-                        Value::test_record(Record {
-                            cols: columns.clone(),
-                            vals: vec![Value::test_int(2), Value::test_int(3), Value::test_int(1)],
-                        }),
-                        Value::test_record(Record {
-                            cols: columns,
-                            vals: vec![Value::test_int(5), Value::test_int(6), Value::test_int(4)],
-                        }),
-                    ],
-                    Span::test_data(),
-                )),
+                result: Some(Value::test_list(vec![
+                    Value::test_record(record! {
+                        "a" => Value::test_int(2),
+                        "b" => Value::test_int(3),
+                        "c" => Value::test_int(1),
+                    }),
+                    Value::test_record(record! {
+                        "a" => Value::test_int(5),
+                        "b" => Value::test_int(6),
+                        "c" => Value::test_int(4),
+                    }),
+                ])),
             },
         ]
     }
@@ -103,8 +93,8 @@ impl Command for RollLeft {
         let by: Option<usize> = call.get_flag(engine_state, stack, "by")?;
         let metadata = input.metadata();
 
-        let cells_only = call.has_flag("cells-only");
-        let value = input.into_value(call.head);
+        let cells_only = call.has_flag(engine_state, stack, "cells-only")?;
+        let value = input.into_value(call.head)?;
         let rotated_value =
             horizontal_rotate_value(value, by, cells_only, &HorizontalDirection::Left)?;
 

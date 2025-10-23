@@ -1,21 +1,19 @@
-use nu_test_support::{nu, pipeline};
+use nu_test_support::nu;
 
 #[test]
 fn regular_columns() {
-    let actual = nu!(pipeline(
-        r#"
-            echo [
-                [first_name, last_name, rusty_at, type];
-
-                [Andrés Robalino '10/11/2013' A]
-                [JT Turner '10/12/2013' B]
-                [Yehuda Katz '10/11/2013' A]
-            ]
-            | reject type first_name
-            | columns
-            | str join ", "
-        "#
-    ));
+    let actual = nu!(r#"
+        echo [
+            [first_name, last_name, rusty_at, type];
+    
+            [Andrés Robalino '10/11/2013' A]
+            [JT Turner '10/12/2013' B]
+            [Yehuda Katz '10/11/2013' A]
+        ]
+        | reject type first_name
+        | columns
+        | str join ", "
+    "#);
 
     assert_eq!(actual.out, "last_name, rusty_at");
 }
@@ -29,52 +27,48 @@ fn skip_cell_rejection() {
 
 #[test]
 fn complex_nested_columns() {
-    let actual = nu!(pipeline(
-        r#"
-            {
-                "nu": {
-                    "committers": [
-                        {"name": "Andrés N. Robalino"},
-                        {"name": "JT Turner"},
-                        {"name": "Yehuda Katz"}
-                    ],
-                    "releases": [
-                        {"version": "0.2"}
-                        {"version": "0.8"},
-                        {"version": "0.9999999"}
-                    ],
-                    "0xATYKARNU": [
-                        ["Th", "e", " "],
-                        ["BIG", " ", "UnO"],
-                        ["punto", "cero"]
-                    ]
-                }
+    let actual = nu!(r#"
+        {
+            "nu": {
+                "committers": [
+                    {"name": "Andrés N. Robalino"},
+                    {"name": "JT Turner"},
+                    {"name": "Yehuda Katz"}
+                ],
+                "releases": [
+                    {"version": "0.2"}
+                    {"version": "0.8"},
+                    {"version": "0.9999999"}
+                ],
+                "0xATYKARNU": [
+                    ["Th", "e", " "],
+                    ["BIG", " ", "UnO"],
+                    ["punto", "cero"]
+                ]
             }
-            | reject nu."0xATYKARNU" nu.committers
-            | get nu
-            | columns
-            | str join ", "
-        "#,
-    ));
+        }
+        | reject nu."0xATYKARNU" nu.committers
+        | get nu
+        | columns
+        | str join ", "
+    "#);
 
     assert_eq!(actual.out, "releases");
 }
 
 #[test]
 fn ignores_duplicate_columns_rejected() {
-    let actual = nu!(pipeline(
-        r#"
-            echo [
-                ["first name", "last name"];
-
-                [Andrés Robalino]
-                [Andrés Jnth]
-            ]
-            | reject "first name" "first name"
-            | columns
-            | str join ", "
-        "#
-    ));
+    let actual = nu!(r#"
+        echo [
+            ["first name", "last name"];
+    
+            [Andrés Robalino]
+            [Andrés Jnth]
+        ]
+        | reject "first name" "first name"
+        | columns
+        | str join ", "
+    "#);
 
     assert_eq!(actual.out, "last name");
 }
@@ -107,29 +101,6 @@ fn reject_nested_field() {
 }
 
 #[test]
-fn reject_two_identical_elements() {
-    let actual = nu!("[[a, a]; [1, 2]] | reject a");
-
-    assert!(actual.out.contains("record 0 fields"));
-}
-
-#[test]
-fn reject_large_vec_with_two_identical_elements() {
-    let actual = nu!("[[a, b, c, d, e, a]; [1323, 23, 45, 100, 2, 2423]] | reject a");
-
-    assert!(!actual.out.contains("1323"));
-    assert!(!actual.out.contains("2423"));
-    assert!(actual.out.contains('b'));
-    assert!(actual.out.contains('c'));
-    assert!(actual.out.contains('d'));
-    assert!(actual.out.contains('e'));
-    assert!(actual.out.contains("23"));
-    assert!(actual.out.contains("45"));
-    assert!(actual.out.contains("100"));
-    assert!(actual.out.contains('2'));
-}
-
-#[test]
 fn reject_optional_column() {
     let actual = nu!("{} | reject foo? | to nuon");
     assert_eq!(actual.out, "{}");
@@ -151,26 +122,35 @@ fn reject_optional_row() {
 }
 
 #[test]
-fn reject_list_columns() {
-    let actual = nu!("let arg = [type size]; [[name type size];[Cargo.toml file 10mb] [Cargo.lock file 10mb] [src dir 100mb]] | reject $arg | to nuon");
-    assert_eq!(actual.out, "[[name]; [Cargo.toml], [Cargo.lock], [src]]");
-}
-
-#[test]
-fn reject_list_rows() {
-    let actual = nu!("let arg = [2 0]; [[name type size];[Cargo.toml file 10mb] [Cargo.lock file 10mb] [src dir 100mb]] | reject $arg | to nuon");
+fn reject_columns_with_list_spread() {
+    let actual = nu!(
+        "let arg = [type size]; [[name type size];[Cargo.toml file 10mb] [Cargo.lock file 10mb] [src dir 100mb]] | reject ...$arg | to nuon"
+    );
     assert_eq!(
         actual.out,
-        "[[name, type, size]; [Cargo.lock, file, 10000000b]]"
+        r#"[[name]; ["Cargo.toml"], ["Cargo.lock"], [src]]"#
     );
 }
 
 #[test]
-fn rject_list_mixed() {
-    let actual = nu!("let arg = [ type 2]; [[name type size];[Cargp.toml file 10mb] [ Cargo.lock file 10mb] [src dir 100mb]] | reject $arg | to nuon");
+fn reject_rows_with_list_spread() {
+    let actual = nu!(
+        "let arg = [2 0]; [[name type size];[Cargo.toml file 10mb] [Cargo.lock file 10mb] [src dir 100mb]] | reject ...$arg | to nuon"
+    );
     assert_eq!(
         actual.out,
-        "[[name, size]; [Cargp.toml, 10000000b], [Cargo.lock, 10000000b]]"
+        r#"[[name, type, size]; ["Cargo.lock", file, 10000000b]]"#
+    );
+}
+
+#[test]
+fn reject_mixed_with_list_spread() {
+    let actual = nu!(
+        "let arg = [type 2]; [[name type size];[Cargp.toml file 10mb] [ Cargo.lock file 10mb] [src dir 100mb]] | reject ...$arg | to nuon"
+    );
+    assert_eq!(
+        actual.out,
+        r#"[[name, size]; ["Cargp.toml", 10000000b], ["Cargo.lock", 10000000b]]"#
     );
 }
 
@@ -184,4 +164,24 @@ fn reject_multiple_rows_ascending() {
 fn reject_multiple_rows_descending() {
     let actual = nu!("[[a,b];[1 2] [3 4] [5 6]] | reject 2 1 | to nuon");
     assert_eq!(actual.out, "[[a, b]; [1, 2]]");
+}
+
+#[test]
+fn test_ignore_errors_flag() {
+    let actual = nu!("[[a, b]; [1, 2], [3, 4], [5, 6]] | reject 5 -o | to nuon");
+    assert_eq!(actual.out, "[[a, b]; [1, 2], [3, 4], [5, 6]]");
+}
+
+#[test]
+fn test_ignore_errors_flag_var() {
+    let actual =
+        nu!("let arg = [5 c]; [[a, b]; [1, 2], [3, 4], [5, 6]] | reject ...$arg -o | to nuon");
+    assert_eq!(actual.out, "[[a, b]; [1, 2], [3, 4], [5, 6]]");
+}
+
+#[test]
+fn test_works_with_integer_path_and_stream() {
+    let actual = nu!("[[N u s h e l l]] | flatten | reject 1 | to nuon");
+
+    assert_eq!(actual.out, "[N, s, h, e, l, l]");
 }

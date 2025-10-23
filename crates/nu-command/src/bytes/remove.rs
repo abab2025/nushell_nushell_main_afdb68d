@@ -1,11 +1,5 @@
-use nu_cmd_base::input_handler::{operate, CmdArgument};
-use nu_engine::CallExt;
-use nu_protocol::{
-    ast::{Call, CellPath},
-    engine::{Command, EngineState, Stack},
-    Category, Example, PipelineData, Record, ShellError, Signature, Span, Spanned, SyntaxShape,
-    Type, Value,
-};
+use nu_cmd_base::input_handler::{CmdArgument, operate};
+use nu_engine::command_prelude::*;
 
 struct Arguments {
     pattern: Vec<u8>,
@@ -32,21 +26,21 @@ impl Command for BytesRemove {
         Signature::build("bytes remove")
             .input_output_types(vec![
                 (Type::Binary, Type::Binary),
-                (Type::Table(vec![]), Type::Table(vec![])),
-                (Type::Record(vec![]), Type::Record(vec![])),
+                (Type::table(), Type::table()),
+                (Type::record(), Type::record()),
             ])
-            .required("pattern", SyntaxShape::Binary, "the pattern to find")
+            .required("pattern", SyntaxShape::Binary, "The pattern to find.")
             .rest(
                 "rest",
                 SyntaxShape::CellPath,
-                "for a data structure input, remove bytes from data at the given cell paths",
+                "For a data structure input, remove bytes from data at the given cell paths.",
             )
             .switch("end", "remove from end of binary", Some('e'))
             .switch("all", "remove occurrences of finding binary", Some('a'))
             .category(Category::Bytes)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Remove bytes."
     }
 
@@ -74,63 +68,52 @@ impl Command for BytesRemove {
         let pattern_to_remove: Vec<u8> = pattern_to_remove.item;
         let arg = Arguments {
             pattern: pattern_to_remove,
-            end: call.has_flag("end"),
+            end: call.has_flag(engine_state, stack, "end")?,
             cell_paths,
-            all: call.has_flag("all"),
+            all: call.has_flag(engine_state, stack, "all")?,
         };
 
-        operate(remove, arg, input, call.head, engine_state.ctrlc.clone())
+        operate(remove, arg, input, call.head, engine_state.signals()).map(|pipeline| {
+            // image/png with some bytes removed is likely not a valid image/png anymore
+            let metadata = pipeline.metadata().map(|m| m.with_content_type(None));
+            pipeline.set_metadata(metadata)
+        })
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "Remove contents",
                 example: "0x[10 AA FF AA FF] | bytes remove 0x[10 AA]",
-                result: Some(Value::binary (
-                    vec![0xFF, 0xAA, 0xFF],
-                    Span::test_data(),
-                )),
+                result: Some(Value::test_binary(vec![0xFF, 0xAA, 0xFF])),
             },
             Example {
                 description: "Remove all occurrences of find binary in record field",
-                example: "{ data: 0x[10 AA 10 BB 10] } | bytes remove -a 0x[10] data",
-                result: Some(Value::test_record(Record {
-                    cols: vec!["data".to_string()],
-                    vals: vec![Value::test_binary(vec![0xAA, 0xBB])]
+                example: "{ data: 0x[10 AA 10 BB 10] } | bytes remove --all 0x[10] data",
+                result: Some(Value::test_record(record! {
+                    "data" => Value::test_binary(vec![0xAA, 0xBB])
                 })),
             },
             Example {
                 description: "Remove occurrences of find binary from end",
-                example: "0x[10 AA 10 BB CC AA 10] | bytes remove -e 0x[10]",
-                result: Some(Value::binary (
-                    vec![0x10, 0xAA, 0x10, 0xBB, 0xCC, 0xAA],
-                    Span::test_data(),
-                )),
+                example: "0x[10 AA 10 BB CC AA 10] | bytes remove --end 0x[10]",
+                result: Some(Value::test_binary(vec![0x10, 0xAA, 0x10, 0xBB, 0xCC, 0xAA])),
+            },
+            Example {
+                description: "Remove find binary from end not found",
+                example: "0x[10 AA 10 BB CC AA 10] | bytes remove --end 0x[11]",
+                result: Some(Value::test_binary(vec![
+                    0x10, 0xAA, 0x10, 0xBB, 0xCC, 0xAA, 0x10,
+                ])),
             },
             Example {
                 description: "Remove all occurrences of find binary in table",
                 example: "[[ColA ColB ColC]; [0x[11 12 13] 0x[14 15 16] 0x[17 18 19]]] | bytes remove 0x[11] ColA ColC",
-                result: Some(Value::list (
-                    vec![Value::test_record(Record {
-                        cols: vec!["ColA".to_string(), "ColB".to_string(), "ColC".to_string()],
-                        vals: vec![
-                            Value::binary (
-                                vec![0x12, 0x13],
-                                Span::test_data(),
-                            ),
-                            Value::binary (
-                                 vec![0x14, 0x15, 0x16],
-                                 Span::test_data(),
-                            ),
-                            Value::binary (
-                                 vec![0x17, 0x18, 0x19],
-                                 Span::test_data(),
-                            ),
-                        ]
-                    })],
-                    Span::test_data(),
-                )),
+                result: Some(Value::test_list(vec![Value::test_record(record! {
+                    "ColA" => Value::test_binary ( vec![0x12, 0x13],),
+                    "ColB" => Value::test_binary ( vec![0x14, 0x15, 0x16],),
+                    "ColC" => Value::test_binary ( vec![0x17, 0x18, 0x19],),
+                })])),
             },
         ]
     }
@@ -175,8 +158,11 @@ fn remove_impl(input: &[u8], arg: &Arguments, span: Span) -> Value {
         }
         // append the remaining thing to result, this can be happening when
         // we have something to remove and remove_all is False.
-        let mut remain = input[..left as usize].iter().copied().rev().collect();
-        result.append(&mut remain);
+        // check if the left is positive, if it is not, we don't need to append anything.
+        if left > 0 {
+            let mut remain = input[..left as usize].iter().copied().rev().collect();
+            result.append(&mut remain);
+        }
         result = result.into_iter().rev().collect();
         Value::binary(result, span)
     } else {

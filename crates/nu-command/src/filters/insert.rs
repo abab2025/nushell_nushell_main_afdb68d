@@ -1,10 +1,7 @@
-use nu_engine::{eval_block, CallExt};
-use nu_protocol::ast::{Call, CellPath, PathMember};
-use nu_protocol::engine::{Closure, Command, EngineState, Stack};
-use nu_protocol::{
-    Category, Example, FromValue, IntoInterruptiblePipelineData, IntoPipelineData, PipelineData,
-    Record, ShellError, Signature, Span, SyntaxShape, Type, Value,
-};
+use std::borrow::Cow;
+
+use nu_engine::{ClosureEval, ClosureEvalOnce, command_prelude::*};
+use nu_protocol::ast::PathMember;
 
 #[derive(Clone)]
 pub struct Insert;
@@ -17,8 +14,8 @@ impl Command for Insert {
     fn signature(&self) -> Signature {
         Signature::build("insert")
             .input_output_types(vec![
-                (Type::Record(vec![]), Type::Record(vec![])),
-                (Type::Table(vec![]), Type::Table(vec![])),
+                (Type::record(), Type::record()),
+                (Type::table(), Type::table()),
                 (
                     Type::List(Box::new(Type::Any)),
                     Type::List(Box::new(Type::Any)),
@@ -27,19 +24,24 @@ impl Command for Insert {
             .required(
                 "field",
                 SyntaxShape::CellPath,
-                "the name of the column to insert",
+                "The name of the column to insert.",
             )
             .required(
                 "new value",
                 SyntaxShape::Any,
-                "the new value to give the cell(s)",
+                "The new value to give the cell(s).",
             )
             .allow_variants_without_examples(true)
             .category(Category::Filters)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Insert a new column, using an expression or closure to create each row's values."
+    }
+
+    fn extra_description(&self) -> &str {
+        "When inserting a column, the closure will be run for each row, and the current row will be passed as the first argument.
+When inserting into a specific index, the closure will instead get the current value at the index or null if inserting at the end of a list/table."
     }
 
     fn search_terms(&self) -> Vec<&str> {
@@ -56,63 +58,81 @@ impl Command for Insert {
         insert(engine_state, stack, call, input)
     }
 
-    fn examples(&self) -> Vec<Example> {
-        vec![Example {
-            description: "Insert a new entry into a single record",
-            example: "{'name': 'nu', 'stars': 5} | insert alias 'Nushell'",
-            result: Some(Value::test_record(Record {
-                cols: vec!["name".into(), "stars".into(), "alias".into()],
-                vals: vec![
-                    Value::test_string("nu"),
-                    Value::test_int(5),
-                    Value::test_string("Nushell"),
-                ],
-            })),
-        },
-        Example {
-            description: "Insert a new column into a table, populating all rows",
-            example: "[[project, lang]; ['Nushell', 'Rust']] | insert type 'shell'",
-            result: Some(Value::list (
-                vec![Value::test_record(Record {
-                    cols: vec!["project".into(), "lang".into(), "type".into()],
-                    vals: vec![Value::test_string("Nushell"), Value::test_string("Rust"), Value::test_string("shell")],
-                })],
-                Span::test_data(),
-            )),
-        },
-        Example {
-            description: "Insert a column with values equal to their row index, plus the value of 'foo' in each row",
-            example: "[[foo]; [7] [8] [9]] | enumerate | insert bar {|e| $e.item.foo + $e.index } | flatten",
-            result: Some(Value::list (
-                vec![
-                    Value::test_record(Record {
-                        cols: vec!["index".into(), "foo".into(), "bar".into()],
-                        vals: vec![
-                            Value::test_int(0),
-                            Value::test_int(7),
-                            Value::test_int(7),
-                        ],
+    fn examples(&self) -> Vec<Example<'_>> {
+        vec![
+            Example {
+                description: "Insert a new entry into a single record",
+                example: "{'name': 'nu', 'stars': 5} | insert alias 'Nushell'",
+                result: Some(Value::test_record(record! {
+                    "name" => Value::test_string("nu"),
+                    "stars" => Value::test_int(5),
+                    "alias" => Value::test_string("Nushell"),
+                })),
+            },
+            Example {
+                description: "Insert a new column into a table, populating all rows",
+                example: "[[project, lang]; ['Nushell', 'Rust']] | insert type 'shell'",
+                result: Some(Value::test_list(vec![Value::test_record(record! {
+                    "project" => Value::test_string("Nushell"),
+                    "lang" => Value::test_string("Rust"),
+                    "type" => Value::test_string("shell"),
+                })])),
+            },
+            Example {
+                description: "Insert a new column with values computed based off the other columns",
+                example: "[[foo]; [7] [8] [9]] | insert bar {|row| $row.foo * 2 }",
+                result: Some(Value::test_list(vec![
+                    Value::test_record(record! {
+                        "foo" => Value::test_int(7),
+                        "bar" => Value::test_int(14),
                     }),
-                    Value::test_record(Record {
-                        cols: vec!["index".into(),"foo".into(), "bar".into()],
-                        vals: vec![
-                            Value::test_int(1),
-                            Value::test_int(8),
-                            Value::test_int(9),
-                        ],
+                    Value::test_record(record! {
+                        "foo" => Value::test_int(8),
+                        "bar" => Value::test_int(16),
                     }),
-                    Value::test_record(Record {
-                        cols: vec!["index".into(), "foo".into(), "bar".into()],
-                        vals: vec![
-                            Value::test_int(2),
-                            Value::test_int(9),
-                            Value::test_int(11),
-                        ],
+                    Value::test_record(record! {
+                        "foo" => Value::test_int(9),
+                        "bar" => Value::test_int(18),
                     }),
-                ],
-                Span::test_data(),
-            )),
-        }]
+                ])),
+            },
+            Example {
+                description: "Insert a new value into a list at an index",
+                example: "[1 2 4] | insert 2 3",
+                result: Some(Value::test_list(vec![
+                    Value::test_int(1),
+                    Value::test_int(2),
+                    Value::test_int(3),
+                    Value::test_int(4),
+                ])),
+            },
+            Example {
+                description: "Insert a new value at the end of a list",
+                example: "[1 2 3] | insert 3 4",
+                result: Some(Value::test_list(vec![
+                    Value::test_int(1),
+                    Value::test_int(2),
+                    Value::test_int(3),
+                    Value::test_int(4),
+                ])),
+            },
+            Example {
+                description: "Insert into a nested path, creating new values as needed",
+                example: "[{} {a: [{}]}] | insert a.0.b \"value\"",
+                result: Some(Value::test_list(vec![
+                    Value::test_record(record!(
+                        "a" => Value::test_list(vec![Value::test_record(record!(
+                            "b" => Value::test_string("value"),
+                        ))]),
+                    )),
+                    Value::test_record(record!(
+                        "a" => Value::test_list(vec![Value::test_record(record!(
+                            "b" => Value::test_string("value"),
+                        ))]),
+                    )),
+                ])),
+            },
+        ]
     }
 }
 
@@ -122,101 +142,194 @@ fn insert(
     call: &Call,
     input: PipelineData,
 ) -> Result<PipelineData, ShellError> {
-    let span = call.head;
-
+    let head = call.head;
     let cell_path: CellPath = call.req(engine_state, stack, 0)?;
     let replacement: Value = call.req(engine_state, stack, 1)?;
 
-    let redirect_stdout = call.redirect_stdout;
-    let redirect_stderr = call.redirect_stderr;
-
-    let engine_state = engine_state.clone();
-    let ctrlc = engine_state.ctrlc.clone();
-
-    // Replace is a block, so set it up and run it instead of using it as the replacement
-    if replacement.as_block().is_ok() {
-        let capture_block: Closure = FromValue::from_value(&replacement)?;
-        let block = engine_state.get_block(capture_block.block_id).clone();
-
-        let mut stack = stack.captures_to_stack(&capture_block.captures);
-        let orig_env_vars = stack.env_vars.clone();
-        let orig_env_hidden = stack.env_hidden.clone();
-
-        input.map(
-            move |mut input| {
-                // with_env() is used here to ensure that each iteration uses
-                // a different set of environment variables.
-                // Hence, a 'cd' in the first loop won't affect the next loop.
-                stack.with_env(&orig_env_vars, &orig_env_hidden);
-
-                // Element argument
-                if let Some(var) = block.signature.get_positional(0) {
-                    if let Some(var_id) = &var.var_id {
-                        stack.add_var(*var_id, input.clone())
-                    }
-                }
-
-                let output = eval_block(
-                    &engine_state,
-                    &mut stack,
-                    &block,
-                    input.clone().into_pipeline_data(),
-                    redirect_stdout,
-                    redirect_stderr,
-                );
-
-                match output {
-                    Ok(pd) => {
-                        let span = pd.span().unwrap_or(span);
-                        if let Err(e) = input.insert_data_at_cell_path(
-                            &cell_path.members,
-                            pd.into_value(span),
-                            span,
-                        ) {
-                            return Value::error(e, span);
+    match input {
+        // Propagate errors in the pipeline
+        PipelineData::Value(Value::Error { error, .. }, ..) => Err(*error),
+        PipelineData::Value(mut value, metadata) => {
+            if let Value::Closure { val, .. } = replacement {
+                match (cell_path.members.first(), &mut value) {
+                    (Some(PathMember::String { .. }), Value::List { vals, .. }) => {
+                        let mut closure = ClosureEval::new(engine_state, stack, *val);
+                        for val in vals {
+                            insert_value_by_closure(
+                                val,
+                                &mut closure,
+                                head,
+                                &cell_path.members,
+                                false,
+                            )?;
                         }
-
-                        input
                     }
-                    Err(e) => Value::error(e, span),
+                    (first, _) => {
+                        insert_single_value_by_closure(
+                            &mut value,
+                            ClosureEvalOnce::new(engine_state, stack, *val),
+                            head,
+                            &cell_path.members,
+                            matches!(first, Some(PathMember::Int { .. })),
+                        )?;
+                    }
                 }
-            },
-            ctrlc,
-        )
-    } else {
-        if let Some(PathMember::Int { val, .. }) = cell_path.members.get(0) {
-            let mut input = input.into_iter();
-            let mut pre_elems = vec![];
-
-            for _ in 0..*val {
-                if let Some(v) = input.next() {
-                    pre_elems.push(v);
-                } else {
-                    pre_elems.push(Value::nothing(span))
-                }
+            } else {
+                value.insert_data_at_cell_path(&cell_path.members, replacement, head)?;
             }
-
-            return Ok(pre_elems
-                .into_iter()
-                .chain(vec![replacement])
-                .chain(input)
-                .into_pipeline_data(ctrlc));
+            Ok(value.into_pipeline_data_with_metadata(metadata))
         }
-        input.map(
-            move |mut input| {
-                let replacement = replacement.clone();
+        PipelineData::ListStream(stream, metadata) => {
+            if let Some((
+                &PathMember::Int {
+                    val,
+                    span: path_span,
+                    ..
+                },
+                path,
+            )) = cell_path.members.split_first()
+            {
+                let mut stream = stream.into_iter();
+                let mut pre_elems = vec![];
 
-                if let Err(e) =
-                    input.insert_data_at_cell_path(&cell_path.members, replacement, span)
-                {
-                    return Value::error(e, span);
+                for idx in 0..val {
+                    if let Some(v) = stream.next() {
+                        pre_elems.push(v);
+                    } else {
+                        return Err(ShellError::InsertAfterNextFreeIndex {
+                            available_idx: idx,
+                            span: path_span,
+                        });
+                    }
                 }
 
-                input
-            },
-            ctrlc,
-        )
+                if path.is_empty() {
+                    if let Value::Closure { val, .. } = replacement {
+                        let value = stream.next();
+                        let end_of_stream = value.is_none();
+                        let value = value.unwrap_or(Value::nothing(head));
+                        let new_value = ClosureEvalOnce::new(engine_state, stack, *val)
+                            .run_with_value(value.clone())?
+                            .into_value(head)?;
+
+                        pre_elems.push(new_value);
+                        if !end_of_stream {
+                            pre_elems.push(value);
+                        }
+                    } else {
+                        pre_elems.push(replacement);
+                    }
+                } else if let Some(mut value) = stream.next() {
+                    if let Value::Closure { val, .. } = replacement {
+                        insert_single_value_by_closure(
+                            &mut value,
+                            ClosureEvalOnce::new(engine_state, stack, *val),
+                            head,
+                            path,
+                            true,
+                        )?;
+                    } else {
+                        value.insert_data_at_cell_path(path, replacement, head)?;
+                    }
+                    pre_elems.push(value)
+                } else {
+                    return Err(ShellError::AccessBeyondEnd {
+                        max_idx: pre_elems.len() - 1,
+                        span: path_span,
+                    });
+                }
+
+                Ok(pre_elems
+                    .into_iter()
+                    .chain(stream)
+                    .into_pipeline_data_with_metadata(
+                        head,
+                        engine_state.signals().clone(),
+                        metadata,
+                    ))
+            } else if let Value::Closure { val, .. } = replacement {
+                let mut closure = ClosureEval::new(engine_state, stack, *val);
+                let stream = stream.map(move |mut value| {
+                    let err = insert_value_by_closure(
+                        &mut value,
+                        &mut closure,
+                        head,
+                        &cell_path.members,
+                        false,
+                    );
+
+                    if let Err(e) = err {
+                        Value::error(e, head)
+                    } else {
+                        value
+                    }
+                });
+                Ok(PipelineData::list_stream(stream, metadata))
+            } else {
+                let stream = stream.map(move |mut value| {
+                    if let Err(e) = value.insert_data_at_cell_path(
+                        &cell_path.members,
+                        replacement.clone(),
+                        head,
+                    ) {
+                        Value::error(e, head)
+                    } else {
+                        value
+                    }
+                });
+
+                Ok(PipelineData::list_stream(stream, metadata))
+            }
+        }
+        PipelineData::Empty => Err(ShellError::IncompatiblePathAccess {
+            type_name: "empty pipeline".to_string(),
+            span: head,
+        }),
+        PipelineData::ByteStream(stream, ..) => Err(ShellError::IncompatiblePathAccess {
+            type_name: stream.type_().describe().into(),
+            span: head,
+        }),
     }
+}
+
+fn insert_value_by_closure(
+    value: &mut Value,
+    closure: &mut ClosureEval,
+    span: Span,
+    cell_path: &[PathMember],
+    first_path_member_int: bool,
+) -> Result<(), ShellError> {
+    let value_at_path = if first_path_member_int {
+        value
+            .follow_cell_path(cell_path)
+            .map(Cow::into_owned)
+            .unwrap_or(Value::nothing(span))
+    } else {
+        value.clone()
+    };
+
+    let new_value = closure.run_with_value(value_at_path)?.into_value(span)?;
+    value.insert_data_at_cell_path(cell_path, new_value, span)
+}
+
+fn insert_single_value_by_closure(
+    value: &mut Value,
+    closure: ClosureEvalOnce,
+    span: Span,
+    cell_path: &[PathMember],
+    first_path_member_int: bool,
+) -> Result<(), ShellError> {
+    let value_at_path = if first_path_member_int {
+        value
+            .follow_cell_path(cell_path)
+            .map(Cow::into_owned)
+            .unwrap_or(Value::nothing(span))
+    } else {
+        value.clone()
+    };
+
+    let new_value = closure.run_with_value(value_at_path)?.into_value(span)?;
+    value.insert_data_at_cell_path(cell_path, new_value, span)
 }
 
 #[cfg(test)]

@@ -1,11 +1,9 @@
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{Category, PipelineData, ShellError, Signature, SyntaxShape, Type};
+use nu_engine::command_prelude::*;
 
 #[derive(Clone)]
-pub struct SubCommand;
+pub struct DateFormat;
 
-impl Command for SubCommand {
+impl Command for DateFormat {
     fn name(&self) -> &str {
         "date format"
     }
@@ -21,13 +19,13 @@ impl Command for SubCommand {
             .optional(
                 "format string",
                 SyntaxShape::String,
-                "the desired date format",
+                "The desired date format.",
             )
             .category(Category::Removed)
     }
 
-    fn usage(&self) -> &str {
-        "Removed command: use `format date` instead"
+    fn description(&self) -> &str {
+        "Removed command: use `format date` instead."
     }
 
     fn run(
@@ -37,10 +35,10 @@ impl Command for SubCommand {
         call: &Call,
         _input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
-        Err(nu_protocol::ShellError::RemovedCommand(
-            self.name().to_string(),
-            "format date".to_owned(),
-            call.head,
-        ))
+        Err(nu_protocol::ShellError::RemovedCommand {
+            removed: self.name().to_string(),
+            replacement: "format date".to_owned(),
+            span: call.head,
+        })
     }
 }

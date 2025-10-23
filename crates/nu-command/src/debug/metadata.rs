@@ -1,9 +1,8 @@
-use nu_engine::CallExt;
-use nu_protocol::ast::{Call, Expr, Expression};
-use nu_protocol::engine::{Command, EngineState, Stack};
+use super::util::{build_metadata_record, extend_record_with_metadata};
+use nu_engine::command_prelude::*;
 use nu_protocol::{
-    record, Category, DataSource, Example, IntoPipelineData, PipelineData, PipelineMetadata,
-    Record, ShellError, Signature, Span, SyntaxShape, Type, Value,
+    PipelineMetadata,
+    ast::{Expr, Expression},
 };
 
 #[derive(Clone)]
@@ -14,20 +13,24 @@ impl Command for Metadata {
         "metadata"
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Get the metadata for items in the stream."
     }
 
     fn signature(&self) -> nu_protocol::Signature {
         Signature::build("metadata")
-            .input_output_types(vec![(Type::Any, Type::Record(vec![]))])
+            .input_output_types(vec![(Type::Any, Type::record())])
             .allow_variants_without_examples(true)
             .optional(
                 "expression",
                 SyntaxShape::Any,
-                "the expression you want metadata for",
+                "The expression you want metadata for.",
             )
             .category(Category::Debug)
+    }
+
+    fn requires_ast_for_arguments(&self) -> bool {
+        true
     }
 
     fn run(
@@ -37,8 +40,19 @@ impl Command for Metadata {
         call: &Call,
         input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
-        let arg = call.positional_nth(0);
+        let arg = call.positional_nth(stack, 0);
         let head = call.head;
+
+        if !matches!(input, PipelineData::Empty)
+            && let Some(arg_expr) = arg
+        {
+            return Err(ShellError::IncompatibleParameters {
+                left_message: "pipeline input was provided".into(),
+                left_span: head,
+                right_message: "but a positional metadata expression was also given".into(),
+                right_span: arg_expr.span,
+            });
+        }
 
         match arg {
             Some(Expression {
@@ -53,16 +67,17 @@ impl Command for Metadata {
                             ..
                         } => {
                             let origin = stack.get_var_with_origin(*var_id, *span)?;
-
-                            Ok(
-                                build_metadata_record(&origin, input.metadata().as_deref(), head)
-                                    .into_pipeline_data(),
+                            Ok(build_metadata_record_value(
+                                &origin,
+                                input.metadata().as_ref(),
+                                head,
                             )
+                            .into_pipeline_data())
                         }
                         _ => {
                             let val: Value = call.req(engine_state, stack, 0)?;
                             Ok(
-                                build_metadata_record(&val, input.metadata().as_deref(), head)
+                                build_metadata_record_value(&val, input.metadata().as_ref(), head)
                                     .into_pipeline_data(),
                             )
                         }
@@ -70,7 +85,7 @@ impl Command for Metadata {
                 } else {
                     let val: Value = call.req(engine_state, stack, 0)?;
                     Ok(
-                        build_metadata_record(&val, input.metadata().as_deref(), head)
+                        build_metadata_record_value(&val, input.metadata().as_ref(), head)
                             .into_pipeline_data(),
                     )
                 }
@@ -78,32 +93,17 @@ impl Command for Metadata {
             Some(_) => {
                 let val: Value = call.req(engine_state, stack, 0)?;
                 Ok(
-                    build_metadata_record(&val, input.metadata().as_deref(), head)
+                    build_metadata_record_value(&val, input.metadata().as_ref(), head)
                         .into_pipeline_data(),
                 )
             }
             None => {
-                let mut record = Record::new();
-                if let Some(x) = input.metadata().as_deref() {
-                    match x {
-                        PipelineMetadata {
-                            data_source: DataSource::Ls,
-                        } => record.push("source", Value::string("ls", head)),
-                        PipelineMetadata {
-                            data_source: DataSource::HtmlThemes,
-                        } => record.push("source", Value::string("into html --list", head)),
-                        PipelineMetadata {
-                            data_source: DataSource::Profiling(values),
-                        } => record.push("profiling", Value::list(values.clone(), head)),
-                    }
-                }
-
-                Ok(Value::record(record, head).into_pipeline_data())
+                Ok(Value::record(build_metadata_record(&input, head), head).into_pipeline_data())
             }
         }
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "Get the metadata of a variable",
@@ -119,36 +119,14 @@ impl Command for Metadata {
     }
 }
 
-fn build_metadata_record(arg: &Value, metadata: Option<&PipelineMetadata>, head: Span) -> Value {
+fn build_metadata_record_value(
+    arg: &Value,
+    metadata: Option<&PipelineMetadata>,
+    head: Span,
+) -> Value {
     let mut record = Record::new();
-
-    let span = arg.span();
-    record.push(
-        "span",
-        Value::record(
-            record! {
-                "start" => Value::int(span.start as i64,span),
-                "end" => Value::int(span.end as i64, span),
-            },
-            head,
-        ),
-    );
-
-    if let Some(x) = metadata {
-        match x {
-            PipelineMetadata {
-                data_source: DataSource::Ls,
-            } => record.push("source", Value::string("ls", head)),
-            PipelineMetadata {
-                data_source: DataSource::HtmlThemes,
-            } => record.push("source", Value::string("into html --list", head)),
-            PipelineMetadata {
-                data_source: DataSource::Profiling(values),
-            } => record.push("profiling", Value::list(values.clone(), head)),
-        }
-    }
-
-    Value::record(record, head)
+    record.push("span", arg.span().into_value(head));
+    Value::record(extend_record_with_metadata(record, metadata, head), head)
 }
 
 #[cfg(test)]

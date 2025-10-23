@@ -1,15 +1,10 @@
-use nu_engine::CallExt;
-use nu_protocol::{
-    ast::Call,
-    engine::{Command, EngineState, Stack},
-    Category, Example, PipelineData, ShellError, Signature, Span, Spanned, SyntaxShape, Type,
-    Value,
-};
-use regex::Regex;
-#[derive(Clone)]
-pub struct SubCommand;
+use fancy_regex::{Regex, escape};
+use nu_engine::command_prelude::*;
 
-impl Command for SubCommand {
+#[derive(Clone)]
+pub struct SplitRow;
+
+impl Command for SplitRow {
     fn name(&self) -> &str {
         "split row"
     }
@@ -27,7 +22,7 @@ impl Command for SubCommand {
             .required(
                 "separator",
                 SyntaxShape::String,
-                "a character or regex that denotes what separates rows",
+                "A character or regex that denotes what separates rows.",
             )
             .named(
                 "number",
@@ -39,7 +34,7 @@ impl Command for SubCommand {
             .category(Category::Strings)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Split a string into multiple rows using a separator."
     }
 
@@ -47,17 +42,7 @@ impl Command for SubCommand {
         vec!["separate", "divide", "regex"]
     }
 
-    fn run(
-        &self,
-        engine_state: &EngineState,
-        stack: &mut Stack,
-        call: &Call,
-        input: PipelineData,
-    ) -> Result<PipelineData, ShellError> {
-        split_row(engine_state, stack, call, input)
-    }
-
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "Split a string into rows of char",
@@ -113,35 +98,78 @@ impl Command for SubCommand {
             },
         ]
     }
+
+    fn is_const(&self) -> bool {
+        true
+    }
+
+    fn run(
+        &self,
+        engine_state: &EngineState,
+        stack: &mut Stack,
+        call: &Call,
+        input: PipelineData,
+    ) -> Result<PipelineData, ShellError> {
+        let separator: Spanned<String> = call.req(engine_state, stack, 0)?;
+        let max_split: Option<usize> = call.get_flag(engine_state, stack, "number")?;
+        let has_regex = call.has_flag(engine_state, stack, "regex")?;
+
+        let args = Arguments {
+            separator,
+            max_split,
+            has_regex,
+        };
+        split_row(engine_state, call, input, args)
+    }
+
+    fn run_const(
+        &self,
+        working_set: &StateWorkingSet,
+        call: &Call,
+        input: PipelineData,
+    ) -> Result<PipelineData, ShellError> {
+        let separator: Spanned<String> = call.req_const(working_set, 0)?;
+        let max_split: Option<usize> = call.get_flag_const(working_set, "number")?;
+        let has_regex = call.has_flag_const(working_set, "regex")?;
+
+        let args = Arguments {
+            separator,
+            max_split,
+            has_regex,
+        };
+        split_row(working_set.permanent(), call, input, args)
+    }
+}
+
+struct Arguments {
+    has_regex: bool,
+    separator: Spanned<String>,
+    max_split: Option<usize>,
 }
 
 fn split_row(
     engine_state: &EngineState,
-    stack: &mut Stack,
     call: &Call,
     input: PipelineData,
+    args: Arguments,
 ) -> Result<PipelineData, ShellError> {
     let name_span = call.head;
-    let separator: Spanned<String> = call.req(engine_state, stack, 0)?;
-    let regex = if call.has_flag("regex") {
-        Regex::new(&separator.item)
+    let regex = if args.has_regex {
+        Regex::new(&args.separator.item)
     } else {
-        let escaped = regex::escape(&separator.item);
+        let escaped = escape(&args.separator.item);
         Regex::new(&escaped)
     }
-    .map_err(|err| {
-        ShellError::GenericError(
-            "Error with regular expression".into(),
-            err.to_string(),
-            Some(separator.span),
-            None,
-            Vec::new(),
-        )
+    .map_err(|e| ShellError::GenericError {
+        error: "Error with regular expression".into(),
+        msg: e.to_string(),
+        span: Some(args.separator.span),
+        help: None,
+        inner: vec![],
     })?;
-    let max_split: Option<usize> = call.get_flag(engine_state, stack, "number")?;
     input.flat_map(
-        move |x| split_row_helper(&x, &regex, max_split, name_span),
-        engine_state.ctrlc.clone(),
+        move |x| split_row_helper(&x, &regex, args.max_split, name_span),
+        engine_state.signals(),
     )
 }
 
@@ -154,21 +182,46 @@ fn split_row_helper(v: &Value, regex: &Regex, max_split: Option<usize>, name: Sp
         v => {
             let v_span = v.span();
 
-            if let Ok(s) = v.as_string() {
+            if let Ok(s) = v.coerce_str() {
                 match max_split {
                     Some(max_split) => regex
                         .splitn(&s, max_split)
-                        .map(|x: &str| Value::string(x, v_span))
+                        .map(|x| match x {
+                            Ok(val) => Value::string(val, v_span),
+                            Err(err) => Value::error(
+                                ShellError::GenericError {
+                                    error: "Error with regular expression".into(),
+                                    msg: err.to_string(),
+                                    span: Some(v_span),
+                                    help: None,
+                                    inner: vec![],
+                                },
+                                v_span,
+                            ),
+                        })
                         .collect(),
                     None => regex
                         .split(&s)
-                        .map(|x: &str| Value::string(x, v_span))
+                        .map(|x| match x {
+                            Ok(val) => Value::string(val, v_span),
+                            Err(err) => Value::error(
+                                ShellError::GenericError {
+                                    error: "Error with regular expression".into(),
+                                    msg: err.to_string(),
+                                    span: Some(v_span),
+                                    help: None,
+                                    inner: vec![],
+                                },
+                                v_span,
+                            ),
+                        })
                         .collect(),
                 }
             } else {
                 vec![Value::error(
-                    ShellError::PipelineMismatch {
+                    ShellError::OnlySupportsThisInputType {
                         exp_input_type: "string".into(),
+                        wrong_type: v.get_type().to_string(),
                         dst_span: name,
                         src_span: v_span,
                     },
@@ -187,6 +240,6 @@ mod test {
     fn test_examples() {
         use crate::test_examples;
 
-        test_examples(SubCommand {})
+        test_examples(SplitRow {})
     }
 }
