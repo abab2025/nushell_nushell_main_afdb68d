@@ -82,7 +82,7 @@ jobs:
       uses: actions-rust-lang/setup-rust-toolchain@v1.5.0
 
     - name: Setup Nushell
-      uses: hustcer/setup-nu@v3.6
+      uses: hustcer/setup-nu@v3.20
       with:
         version: 0.85.0
       env:
@@ -170,7 +170,7 @@ jobs:
       uses: actions-rust-lang/setup-rust-toolchain@v1.5.0
 
     - name: Setup Nushell
-      uses: hustcer/setup-nu@v3.6
+      uses: hustcer/setup-nu@v3.20
       with:
         version: 0.85.0
       env:
