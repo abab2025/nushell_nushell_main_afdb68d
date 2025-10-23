@@ -1,6 +1,8 @@
-use indexmap::map::IndexMap;
-use nu_protocol::ast::Call;
-use nu_protocol::{IntoPipelineData, PipelineData, Record, ShellError, Span, Value};
+use core::slice;
+use indexmap::IndexMap;
+use nu_protocol::{
+    IntoPipelineData, PipelineData, Range, ShellError, Signals, Span, Value, engine::Call,
+};
 
 pub fn run_with_function(
     call: &Call,
@@ -27,7 +29,7 @@ fn helper_for_tables(
     for val in values {
         match val {
             Value::Record { val, .. } => {
-                for (key, value) in val {
+                for (key, value) in &**val {
                     column_values
                         .entry(key.clone())
                         .and_modify(|v: &mut Vec<Value>| v.push(value.clone()))
@@ -49,12 +51,12 @@ fn helper_for_tables(
         }
     }
     if column_totals.keys().len() == 0 {
-        return Err(ShellError::UnsupportedInput(
-            "Unable to give a result with this input".to_string(),
-            "value originates from here".into(),
-            name,
-            val_span,
-        ));
+        return Err(ShellError::UnsupportedInput {
+            msg: "Unable to give a result with this input".to_string(),
+            input: "value originates from here".into(),
+            msg_span: name,
+            input_span: val_span,
+        });
     }
 
     Ok(Value::record(column_totals.into_iter().collect(), name))
@@ -69,51 +71,56 @@ pub fn calculate(
     let span = values.span().unwrap_or(name);
     match values {
         PipelineData::ListStream(s, ..) => {
-            helper_for_tables(&s.collect::<Vec<Value>>(), span, name, mf)
+            helper_for_tables(&s.into_iter().collect::<Vec<Value>>(), span, name, mf)
         }
         PipelineData::Value(Value::List { ref vals, .. }, ..) => match &vals[..] {
             [Value::Record { .. }, _end @ ..] => helper_for_tables(
                 vals,
-                values.span().expect("PipelineData::Value had no span"),
+                values.span().expect("PipelineData::value had no span"),
                 name,
                 mf,
             ),
             _ => mf(vals, span, name),
         },
-        PipelineData::Value(Value::Record { val: record, .. }, ..) => {
-            let new_vals: Result<Vec<Value>, ShellError> = record
-                .vals
-                .into_iter()
-                .map(|val| mf(&[val], span, name))
-                .collect();
-            match new_vals {
-                Ok(vec) => Ok(Value::record(
-                    Record {
-                        cols: record.cols,
-                        vals: vec,
-                    },
-                    span,
-                )),
-                Err(err) => Err(err),
-            }
+        PipelineData::Value(Value::Record { val, .. }, ..) => {
+            let mut record = val.into_owned();
+            record
+                .iter_mut()
+                .try_for_each(|(_, val)| -> Result<(), ShellError> {
+                    *val = mf(slice::from_ref(val), span, name)?;
+                    Ok(())
+                })?;
+            Ok(Value::record(record, span))
         }
         PipelineData::Value(Value::Range { val, .. }, ..) => {
+            ensure_bounded(val.as_ref(), span, name)?;
             let new_vals: Result<Vec<Value>, ShellError> = val
-                .into_range_iter(None)?
+                .into_range_iter(span, Signals::empty())
                 .map(|val| mf(&[val], span, name))
                 .collect();
 
             mf(&new_vals?, span, name)
         }
         PipelineData::Value(val, ..) => mf(&[val], span, name),
-        PipelineData::Empty { .. } => Err(ShellError::PipelineEmpty { dst_span: name }),
-        val => Err(ShellError::UnsupportedInput(
-            "Only ints, floats, lists, records, or ranges are supported".into(),
-            "value originates from here".into(),
-            name,
-            // This requires both the ListStream and Empty match arms to be above it.
-            val.span()
+        PipelineData::Empty => Err(ShellError::PipelineEmpty { dst_span: name }),
+        val => Err(ShellError::UnsupportedInput {
+            msg: "Only ints, floats, lists, records, or ranges are supported".into(),
+            input: "value originates from here".into(),
+            msg_span: name,
+            input_span: val
+                .span()
                 .expect("non-Empty non-ListStream PipelineData had no span"),
-        )),
+        }),
     }
+}
+
+pub fn ensure_bounded(range: &Range, val_span: Span, call_span: Span) -> Result<(), ShellError> {
+    if range.is_bounded() {
+        return Ok(());
+    }
+    Err(ShellError::IncorrectValue {
+        msg: "Range must be bounded".to_string(),
+        val_span,
+        call_span,
+    })
 }

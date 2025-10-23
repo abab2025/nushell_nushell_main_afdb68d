@@ -1,62 +1,27 @@
-use nu_test_support::fs::Stub::FileWithContentToBeTrimmed;
-use nu_test_support::playground::Playground;
-use nu_test_support::{nu, pipeline};
+use nu_test_support::nu;
 
+const SAMPLE_CSV_CONTENT: &str = r#"
+            [[first_name, last_name, rusty_at, type];
+            [Andrés, Robalino, "10/11/2013", A],
+            [JT, Turner, "10/12/2013", B],
+            [Yehuda, Katz, "10/11/2013", A],
+            [JT, Turner, "10/12/2013", B],
+            [Yehuda, Katz, "10/11/2013", A]]
+            "#;
 #[test]
 fn removes_duplicate_rows() {
-    Playground::setup("uniq_test_1", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
-            "los_tres_caballeros.csv",
-            r#"
-                first_name,last_name,rusty_at,type
-                Andrés,Robalino,10/11/2013,A
-                JT,Turner,10/12/2013,B
-                Yehuda,Katz,10/11/2013,A
-                JT,Turner,10/12/2013,B
-                Yehuda,Katz,10/11/2013,A
-            "#,
-        )]);
+    let actual = nu!(format!("{SAMPLE_CSV_CONTENT} | uniq | length"));
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                open los_tres_caballeros.csv
-                | uniq
-                | length
-            "
-        ));
-
-        assert_eq!(actual.out, "3");
-    })
+    assert_eq!(actual.out, "3");
 }
 
 #[test]
 fn uniq_values() {
-    Playground::setup("uniq_test_2", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
-            "los_tres_caballeros.csv",
-            r#"
-                first_name,last_name,rusty_at,type
-                Andrés,Robalino,10/11/2013,A
-                JT,Turner,10/12/2013,B
-                Yehuda,Katz,10/11/2013,A
-                JT,Turner,10/12/2013,B
-                Yehuda,Katz,10/11/2013,A
-            "#,
-        )]);
+    let actual = nu!(format!(
+        "{SAMPLE_CSV_CONTENT} | select type | uniq | length"
+    ));
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                open los_tres_caballeros.csv
-                | select type
-                | uniq
-                | length
-            "
-        ));
-
-        assert_eq!(actual.out, "2");
-    })
+    assert_eq!(actual.out, "2");
 }
 
 #[test]
@@ -68,10 +33,7 @@ fn uniq_empty() {
 
 #[test]
 fn nested_json_structures() {
-    Playground::setup("uniq_test_3", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
-            "nested_json_structures.json",
-            r#"
+    let sample = r#"
             [
                 {
                   "name": "this is duplicated",
@@ -114,60 +76,46 @@ fn nested_json_structures() {
                   }
                 }
               ]
-            "#,
-        )]);
+            "#;
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            "
-                open nested_json_structures.json
-                | uniq
-                | length
-            "
-        ));
-        assert_eq!(actual.out, "3");
-    })
+    let actual = nu!(format!("'{sample}' | from json | uniq | length"));
+
+    assert_eq!(actual.out, "3");
 }
 
 #[test]
 fn uniq_when_keys_out_of_order() {
-    let actual = nu!(pipeline(
-        r#"
-            [{"a": "a", "b": [1,2,3]}, {"b": [1,2,3], "a": "a"}]
-            | uniq
-            | length
-        "#
-    ));
+    let actual = nu!(r#"
+        [{"a": "a", "b": [1,2,3]}, {"b": [1,2,3], "a": "a"}]
+        | uniq
+        | length
+    "#);
 
     assert_eq!(actual.out, "1");
 }
 
 #[test]
 fn uniq_counting() {
-    let actual = nu!(pipeline(
-        r#"
-            ["A", "B", "A"]
-            | wrap item
-            | uniq --count
-            | flatten
-            | where item == A
-            | get count
-            | get 0
-        "#
-    ));
+    let actual = nu!(r#"
+        ["A", "B", "A"]
+        | wrap item
+        | uniq --count
+        | flatten
+        | where item == A
+        | get count
+        | get 0
+    "#);
     assert_eq!(actual.out, "2");
 
-    let actual = nu!(pipeline(
-        r#"
-            ["A", "B", "A"]
-            | wrap item
-            | uniq --count
-            | flatten
-            | where item == B
-            | get count
-            | get 0
-        "#
-    ));
+    let actual = nu!(r#"
+        ["A", "B", "A"]
+        | wrap item
+        | uniq --count
+        | flatten
+        | where item == B
+        | get count
+        | get 0
+    "#);
     assert_eq!(actual.out, "1");
 }
 
@@ -194,57 +142,53 @@ fn uniq_simple_vals_strs() {
 
 #[test]
 fn table() {
-    let actual = nu!(pipeline(
-        "
-            [[fruit day]; [apple monday] [apple friday] [Apple friday] [apple monday] [pear monday] [orange tuesday]]
-            | uniq
-        "
-    ));
+    let actual = nu!("
+        [[fruit day]; [apple monday] [apple friday] [Apple friday] [apple monday] [pear monday] [orange tuesday]]
+        | uniq
+    ");
 
-    let expected = nu!("[[fruit day]; [apple monday] [apple friday] [Apple friday] [pear monday] [orange tuesday]]");
+    let expected = nu!(
+        "[[fruit day]; [apple monday] [apple friday] [Apple friday] [pear monday] [orange tuesday]]"
+    );
     assert_eq!(actual.out, expected.out);
 }
 
 #[test]
 fn table_with_ignore_case() {
-    let actual = nu!(pipeline(
-        r#"
-            [[origin, people];
-                [World, (
-                    [[name, meal];
-                        ['Geremias', {plate: 'bitoque', carbs: 100}]
-                    ]
-                )],
-                [World, (
-                    [[name, meal];
-                        ['Martin', {plate: 'bitoque', carbs: 100}]
-                    ]
-                )],
-                [World, (
-                    [[name, meal];
-                        ['Geremias', {plate: 'Bitoque', carbs: 100}]
-                    ]
-                )],
-            ] | uniq -i
-        "#
-    ));
+    let actual = nu!(r#"
+        [[origin, people];
+            [World, (
+                [[name, meal];
+                    ['Geremias', {plate: 'bitoque', carbs: 100}]
+                ]
+            )],
+            [World, (
+                [[name, meal];
+                    ['Martin', {plate: 'bitoque', carbs: 100}]
+                ]
+            )],
+            [World, (
+                [[name, meal];
+                    ['Geremias', {plate: 'Bitoque', carbs: 100}]
+                ]
+            )],
+        ] | uniq --ignore-case
+    "#);
 
-    let expected = nu!(pipeline(
-        r#"
-        echo [[origin, people];
-                [World, (
-                    [[name, meal];
-                        ['Geremias', {plate: 'bitoque', carbs: 100}]
-                    ]
-                )],
-                [World, (
-                    [[name, meal];
-                        ['Martin', {plate: 'bitoque', carbs: 100}]
-                    ]
-                )],
-            ]
-        "#
-    ));
+    let expected = nu!(r#"
+    echo [[origin, people];
+            [World, (
+                [[name, meal];
+                    ['Geremias', {plate: 'bitoque', carbs: 100}]
+                ]
+            )],
+            [World, (
+                [[name, meal];
+                    ['Martin', {plate: 'bitoque', carbs: 100}]
+                ]
+            )],
+        ]
+    "#);
 
     assert_eq!(actual.out, expected.out);
 }

@@ -1,33 +1,24 @@
-use nu_test_support::fs::Stub::FileWithContentToBeTrimmed;
-use nu_test_support::playground::Playground;
-use nu_test_support::{nu, pipeline};
+use nu_test_support::nu;
 
 #[test]
 fn rows() {
-    Playground::setup("take_test_1", |dirs, sandbox| {
-        sandbox.with_files(vec![FileWithContentToBeTrimmed(
-            "caballeros.csv",
-            r#"
-                name,lucky_code
-                Andrés,1
-                JT,1
-                Jason,2
-                Yehuda,1
-            "#,
-        )]);
+    let sample = r#"
+        [[name,   lucky_code];
+         [Andrés, 1],
+         [JT    , 1],
+         [Jason , 2],
+         [Yehuda, 1]]"#;
 
-        let actual = nu!(
-            cwd: dirs.test(), pipeline(
-            r#"
-                open caballeros.csv
-                | take 3
-                | get lucky_code
-                | math sum
-                "#
-        ));
+    let actual = nu!(format!(
+        r#"
+            {sample}
+            | take 3
+            | get lucky_code
+            | math sum
+        "#
+    ));
 
-        assert_eq!(actual.out, "4");
-    })
+    assert_eq!(actual.out, "4");
 }
 
 #[test]
@@ -45,6 +36,20 @@ fn fails_on_string() {
 }
 
 #[test]
+fn takes_bytes() {
+    let actual = nu!("(0x[aa bb cc] | take 2) == 0x[aa bb]");
+
+    assert_eq!(actual.out, "true");
+}
+
+#[test]
+fn takes_bytes_from_stream() {
+    let actual = nu!("(1.. | each { 0x[aa bb cc] } | bytes collect | take 2) == 0x[aa bb]");
+
+    assert_eq!(actual.out, "true");
+}
+
+#[test]
 // covers a situation where `take` used to behave strangely on list<binary> input
 fn works_with_binary_list() {
     let actual = nu!(r#"
@@ -52,4 +57,14 @@ fn works_with_binary_list() {
         "#);
 
     assert_eq!(actual.out, "true");
+}
+
+#[test]
+fn takes_bytes_and_drops_content_type() {
+    let actual = nu!(format!(
+        "open {} | take 3 | metadata | get content_type? | describe",
+        file!(),
+    ));
+
+    assert_eq!(actual.out, "nothing");
 }

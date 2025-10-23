@@ -1,5 +1,6 @@
 use nu_path::canonicalize_with;
 use nu_test_support::fs::Stub::EmptyFile;
+use nu_test_support::nu;
 use nu_test_support::playground::Playground;
 use pretty_assertions::assert_eq;
 use std::path::Path;
@@ -7,7 +8,7 @@ use std::path::Path;
 #[test]
 fn canonicalize_path() {
     Playground::setup("nu_path_test_1", |dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile("spam.txt")]);
+        sandbox.with_files(&[EmptyFile("spam.txt")]);
 
         let mut spam = dirs.test().to_owned();
         spam.push("spam.txt");
@@ -22,7 +23,7 @@ fn canonicalize_path() {
 #[test]
 fn canonicalize_unicode_path() {
     Playground::setup("nu_path_test_1", |dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile("🚒.txt")]);
+        sandbox.with_files(&[EmptyFile("🚒.txt")]);
 
         let mut spam = dirs.test().to_owned();
         spam.push("🚒.txt");
@@ -44,7 +45,7 @@ fn canonicalize_non_utf8_path() {
 #[test]
 fn canonicalize_path_relative_to() {
     Playground::setup("nu_path_test_1", |dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile("spam.txt")]);
+        sandbox.with_files(&[EmptyFile("spam.txt")]);
 
         let actual = canonicalize_with("spam.txt", dirs.test()).expect("Failed to canonicalize");
         let mut expected = dirs.test().to_owned();
@@ -58,7 +59,7 @@ fn canonicalize_path_relative_to() {
 fn canonicalize_unicode_path_relative_to_unicode_path_with_spaces() {
     Playground::setup("nu_path_test_1", |dirs, sandbox| {
         sandbox.mkdir("e-$ èрт🚒♞中片-j");
-        sandbox.with_files(vec![EmptyFile("e-$ èрт🚒♞中片-j/🚒.txt")]);
+        sandbox.with_files(&[EmptyFile("e-$ èрт🚒♞中片-j/🚒.txt")]);
 
         let mut relative_to = dirs.test().to_owned();
         relative_to.push("e-$ èрт🚒♞中片-j");
@@ -80,7 +81,7 @@ fn canonicalize_non_utf8_path_relative_to_non_utf8_path_with_spaces() {
 #[test]
 fn canonicalize_absolute_path_relative_to() {
     Playground::setup("nu_path_test_1", |dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile("spam.txt")]);
+        sandbox.with_files(&[EmptyFile("spam.txt")]);
 
         let mut absolute_path = dirs.test().to_owned();
         absolute_path.push("spam.txt");
@@ -115,7 +116,7 @@ fn canonicalize_many_dots() {
 #[test]
 fn canonicalize_path_with_dot_relative_to() {
     Playground::setup("nu_path_test_1", |dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile("spam.txt")]);
+        sandbox.with_files(&[EmptyFile("spam.txt")]);
 
         let actual = canonicalize_with("./spam.txt", dirs.test()).expect("Failed to canonicalize");
         let mut expected = dirs.test().to_owned();
@@ -128,7 +129,7 @@ fn canonicalize_path_with_dot_relative_to() {
 #[test]
 fn canonicalize_path_with_many_dots_relative_to() {
     Playground::setup("nu_path_test_1", |dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile("spam.txt")]);
+        sandbox.with_files(&[EmptyFile("spam.txt")]);
 
         let actual = canonicalize_with("././/.//////./././//.////spam.txt", dirs.test())
             .expect("Failed to canonicalize");
@@ -154,7 +155,7 @@ fn canonicalize_double_dot() {
 fn canonicalize_path_with_double_dot_relative_to() {
     Playground::setup("nu_path_test_1", |dirs, sandbox| {
         sandbox.mkdir("foo");
-        sandbox.with_files(vec![EmptyFile("spam.txt")]);
+        sandbox.with_files(&[EmptyFile("spam.txt")]);
 
         let actual =
             canonicalize_with("foo/../spam.txt", dirs.test()).expect("Failed to canonicalize");
@@ -169,7 +170,7 @@ fn canonicalize_path_with_double_dot_relative_to() {
 fn canonicalize_path_with_many_double_dots_relative_to() {
     Playground::setup("nu_path_test_1", |dirs, sandbox| {
         sandbox.mkdir("foo/bar/baz");
-        sandbox.with_files(vec![EmptyFile("spam.txt")]);
+        sandbox.with_files(&[EmptyFile("spam.txt")]);
 
         let actual = canonicalize_with("foo/bar/baz/../../../spam.txt", dirs.test())
             .expect("Failed to canonicalize");
@@ -181,23 +182,30 @@ fn canonicalize_path_with_many_double_dots_relative_to() {
 }
 
 #[test]
-fn canonicalize_ndots() {
-    let cwd = std::env::current_dir().expect("Could not get current directory");
-    let actual = canonicalize_with("...", &cwd).expect("Failed to canonicalize");
-    let expected = cwd
-        .parent()
-        .expect("Could not get parent of current directory")
-        .parent()
-        .expect("Could not get parent of a parent of current directory");
+fn canonicalize_ndots2() {
+    // This test will fail if you have the nushell repo on the root partition
+    // So, let's start in a nested folder before trying to canonicalize_with "..."
+    Playground::setup("nu_path_test_1", |dirs, sandbox| {
+        sandbox.mkdir("aaa/bbb/ccc");
+        let output = nu!( cwd: dirs.root(), "cd nu_path_test_1/aaa/bbb/ccc; $env.PWD");
+        let cwd = Path::new(&output.out);
 
-    assert_eq!(actual, expected);
+        let actual = canonicalize_with("...", cwd).expect("Failed to canonicalize");
+        let expected = cwd
+            .parent()
+            .expect("Could not get parent of current directory")
+            .parent()
+            .expect("Could not get parent of a parent of current directory");
+
+        assert_eq!(actual, expected);
+    });
 }
 
 #[test]
 fn canonicalize_path_with_3_ndots_relative_to() {
     Playground::setup("nu_path_test_1", |dirs, sandbox| {
         sandbox.mkdir("foo/bar");
-        sandbox.with_files(vec![EmptyFile("spam.txt")]);
+        sandbox.with_files(&[EmptyFile("spam.txt")]);
 
         let actual =
             canonicalize_with("foo/bar/.../spam.txt", dirs.test()).expect("Failed to canonicalize");
@@ -212,7 +220,7 @@ fn canonicalize_path_with_3_ndots_relative_to() {
 fn canonicalize_path_with_many_3_ndots_relative_to() {
     Playground::setup("nu_path_test_1", |dirs, sandbox| {
         sandbox.mkdir("foo/bar/baz/eggs/sausage/bacon");
-        sandbox.with_files(vec![EmptyFile("spam.txt")]);
+        sandbox.with_files(&[EmptyFile("spam.txt")]);
 
         let actual = canonicalize_with(
             "foo/bar/baz/eggs/sausage/bacon/.../.../.../spam.txt",
@@ -230,7 +238,7 @@ fn canonicalize_path_with_many_3_ndots_relative_to() {
 fn canonicalize_path_with_4_ndots_relative_to() {
     Playground::setup("nu_path_test_1", |dirs, sandbox| {
         sandbox.mkdir("foo/bar/baz");
-        sandbox.with_files(vec![EmptyFile("spam.txt")]);
+        sandbox.with_files(&[EmptyFile("spam.txt")]);
 
         let actual = canonicalize_with("foo/bar/baz/..../spam.txt", dirs.test())
             .expect("Failed to canonicalize");
@@ -245,7 +253,7 @@ fn canonicalize_path_with_4_ndots_relative_to() {
 fn canonicalize_path_with_many_4_ndots_relative_to() {
     Playground::setup("nu_path_test_1", |dirs, sandbox| {
         sandbox.mkdir("foo/bar/baz/eggs/sausage/bacon");
-        sandbox.with_files(vec![EmptyFile("spam.txt")]);
+        sandbox.with_files(&[EmptyFile("spam.txt")]);
 
         let actual = canonicalize_with(
             "foo/bar/baz/eggs/sausage/bacon/..../..../spam.txt",
@@ -263,7 +271,7 @@ fn canonicalize_path_with_many_4_ndots_relative_to() {
 fn canonicalize_path_with_way_too_many_dots_relative_to() {
     Playground::setup("nu_path_test_1", |dirs, sandbox| {
         sandbox.mkdir("foo/bar/baz/eggs/sausage/bacon/vikings");
-        sandbox.with_files(vec![EmptyFile("spam.txt")]);
+        sandbox.with_files(&[EmptyFile("spam.txt")]);
 
         let mut relative_to = dirs.test().to_owned();
         relative_to.push("foo/bar/baz/eggs/sausage/bacon/vikings");
@@ -281,7 +289,7 @@ fn canonicalize_path_with_way_too_many_dots_relative_to() {
 fn canonicalize_unicode_path_with_way_too_many_dots_relative_to_unicode_path_with_spaces() {
     Playground::setup("nu_path_test_1", |dirs, sandbox| {
         sandbox.mkdir("foo/áčěéí  +šř=é/baz/eggs/e-$ èрт🚒♞中片-j/bacon/öäöä öäöä");
-        sandbox.with_files(vec![EmptyFile("🚒.txt")]);
+        sandbox.with_files(&[EmptyFile("🚒.txt")]);
 
         let mut relative_to = dirs.test().to_owned();
         relative_to.push("foo/áčěéí  +šř=é/baz/eggs/e-$ èрт🚒♞中片-j/bacon/öäöä öäöä");
@@ -321,7 +329,7 @@ fn canonicalize_tilde_relative_to() {
 #[test]
 fn canonicalize_symlink() {
     Playground::setup("nu_path_test_1", |dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile("spam.txt")]);
+        sandbox.with_files(&[EmptyFile("spam.txt")]);
         sandbox.symlink("spam.txt", "link_to_spam.txt");
 
         let mut symlink_path = dirs.test().to_owned();
@@ -340,7 +348,7 @@ fn canonicalize_symlink() {
 #[test]
 fn canonicalize_symlink_relative_to() {
     Playground::setup("nu_path_test_1", |dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile("spam.txt")]);
+        sandbox.with_files(&[EmptyFile("spam.txt")]);
         sandbox.symlink("spam.txt", "link_to_spam.txt");
 
         let actual =
@@ -371,7 +379,7 @@ fn canonicalize_symlink_loop_relative_to_should_fail() {
 #[test]
 fn canonicalize_nested_symlink_relative_to() {
     Playground::setup("nu_path_test_1", |dirs, sandbox| {
-        sandbox.with_files(vec![EmptyFile("spam.txt")]);
+        sandbox.with_files(&[EmptyFile("spam.txt")]);
         sandbox.symlink("spam.txt", "link_to_spam.txt");
         sandbox.symlink("link_to_spam.txt", "link_to_link_to_spam.txt");
 
@@ -389,7 +397,7 @@ fn canonicalize_nested_symlink_relative_to() {
 fn canonicalize_nested_symlink_within_symlink_dir_relative_to() {
     Playground::setup("nu_path_test_1", |dirs, sandbox| {
         sandbox.mkdir("foo/bar/baz");
-        sandbox.with_files(vec![EmptyFile("foo/bar/baz/spam.txt")]);
+        sandbox.with_files(&[EmptyFile("foo/bar/baz/spam.txt")]);
         sandbox.symlink("foo/bar/baz/spam.txt", "foo/bar/link_to_spam.txt");
         sandbox.symlink("foo/bar/link_to_spam.txt", "foo/link_to_link_to_spam.txt");
         sandbox.symlink("foo", "link_to_foo");

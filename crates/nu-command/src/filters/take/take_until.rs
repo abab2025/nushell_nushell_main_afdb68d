@@ -1,10 +1,5 @@
-use nu_engine::{eval_block, CallExt};
-use nu_protocol::{
-    ast::Call,
-    engine::{Closure, Command, EngineState, Stack},
-    Category, Example, IntoInterruptiblePipelineData, PipelineData, Record, ShellError, Signature,
-    Span, SyntaxShape, Type, Value,
-};
+use nu_engine::{ClosureEval, command_prelude::*};
+use nu_protocol::engine::Closure;
 
 #[derive(Clone)]
 pub struct TakeUntil;
@@ -16,59 +11,51 @@ impl Command for TakeUntil {
 
     fn signature(&self) -> Signature {
         Signature::build(self.name())
-            .input_output_types(vec![
-                (Type::Table(vec![]), Type::Table(vec![])),
-                (
-                    Type::List(Box::new(Type::Any)),
-                    Type::List(Box::new(Type::Any)),
-                ),
-            ])
+            .input_output_types(vec![(
+                Type::List(Box::new(Type::Any)),
+                Type::List(Box::new(Type::Any)),
+            )])
             .required(
                 "predicate",
-                SyntaxShape::Closure(Some(vec![SyntaxShape::Any, SyntaxShape::Int])),
-                "the predicate that element(s) must not match",
+                SyntaxShape::Closure(Some(vec![SyntaxShape::Any])),
+                "The predicate that element(s) must not match.",
             )
             .category(Category::Filters)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Take elements of the input until a predicate is true."
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
                 description: "Take until the element is positive",
                 example: "[-1 -2 9 1] | take until {|x| $x > 0 }",
-                result: Some(Value::list(
-                    vec![Value::test_int(-1), Value::test_int(-2)],
-                    Span::test_data(),
-                )),
+                result: Some(Value::test_list(vec![
+                    Value::test_int(-1),
+                    Value::test_int(-2),
+                ])),
             },
             Example {
                 description: "Take until the element is positive using stored condition",
                 example: "let cond = {|x| $x > 0 }; [-1 -2 9 1] | take until $cond",
-                result: Some(Value::list(
-                    vec![Value::test_int(-1), Value::test_int(-2)],
-                    Span::test_data(),
-                )),
+                result: Some(Value::test_list(vec![
+                    Value::test_int(-1),
+                    Value::test_int(-2),
+                ])),
             },
             Example {
                 description: "Take until the field value is positive",
                 example: "[{a: -1} {a: -2} {a: 9} {a: 1}] | take until {|x| $x.a > 0 }",
-                result: Some(Value::list(
-                    vec![
-                        Value::test_record(Record {
-                            cols: vec!["a".to_string()],
-                            vals: vec![Value::test_int(-1)],
-                        }),
-                        Value::test_record(Record {
-                            cols: vec!["a".to_string()],
-                            vals: vec![Value::test_int(-2)],
-                        }),
-                    ],
-                    Span::test_data(),
-                )),
+                result: Some(Value::test_list(vec![
+                    Value::test_record(record! {
+                        "a" => Value::test_int(-1),
+                    }),
+                    Value::test_record(record! {
+                        "a" => Value::test_int(-2),
+                    }),
+                ])),
             },
         ]
     }
@@ -80,41 +67,22 @@ impl Command for TakeUntil {
         call: &Call,
         input: PipelineData,
     ) -> Result<PipelineData, ShellError> {
-        let span = call.head;
+        let head = call.head;
+        let closure: Closure = call.req(engine_state, stack, 0)?;
 
-        let capture_block: Closure = call.req(engine_state, stack, 0)?;
+        let mut closure = ClosureEval::new(engine_state, stack, closure);
 
-        let block = engine_state.get_block(capture_block.block_id).clone();
-        let var_id = block.signature.get_positional(0).and_then(|arg| arg.var_id);
-
-        let mut stack = stack.captures_to_stack(&capture_block.captures);
-
-        let ctrlc = engine_state.ctrlc.clone();
-        let engine_state = engine_state.clone();
-
-        let redirect_stdout = call.redirect_stdout;
-        let redirect_stderr = call.redirect_stderr;
-
+        let metadata = input.metadata();
         Ok(input
-            .into_iter_strict(span)?
+            .into_iter_strict(head)?
             .take_while(move |value| {
-                if let Some(var_id) = var_id {
-                    stack.add_var(var_id, value.clone());
-                }
-
-                !eval_block(
-                    &engine_state,
-                    &mut stack,
-                    &block,
-                    PipelineData::empty(),
-                    redirect_stdout,
-                    redirect_stderr,
-                )
-                .map_or(false, |pipeline_data| {
-                    pipeline_data.into_value(span).is_true()
-                })
+                closure
+                    .run_with_value(value.clone())
+                    .and_then(|data| data.into_value(head))
+                    .map(|cond| cond.is_false())
+                    .unwrap_or(false)
             })
-            .into_pipeline_data(ctrlc))
+            .into_pipeline_data_with_metadata(head, engine_state.signals().clone(), metadata))
     }
 }
 

@@ -1,12 +1,14 @@
 use chrono::{DateTime, FixedOffset};
-use nu_protocol::{ShellError, Span, Value};
+use nu_protocol::{Filesize, ShellError, Span, Value};
 use std::hash::{Hash, Hasher};
 
-/// A subset of [Value](crate::Value), which is hashable.
-/// And it means that we can put the value into something like [HashMap](std::collections::HashMap) or [HashSet](std::collections::HashSet)
-/// for further usage like value statistics.
+/// A subset of [`Value`], which is hashable.
+/// And it means that we can put the value into something like
+/// [`HashMap`](std::collections::HashMap) or [`HashSet`](std::collections::HashSet) for further
+/// usage like value statistics.
 ///
-/// For now the main way to crate a [HashableValue] is using [from_value](HashableValue::from_value)
+/// For now the main way to crate a [`HashableValue`] is using
+/// [`from_value`](HashableValue::from_value)
 ///
 /// Please note that although each variant contains `span` field, but during hashing, this field will not be concerned.
 /// Which means that the following will be true:
@@ -28,7 +30,7 @@ pub enum HashableValue {
         span: Span,
     },
     Filesize {
-        val: i64,
+        val: Filesize,
         span: Span,
     },
     Duration {
@@ -102,12 +104,12 @@ impl HashableValue {
 
             // Explicitly propagate errors instead of dropping them.
             Value::Error { error, .. } => Err(*error),
-            _ => Err(ShellError::UnsupportedInput(
-                "input value is not hashable".into(),
-                format!("input type: {:?}", value.get_type()),
-                span,
-                value.span(),
-            )),
+            _ => Err(ShellError::UnsupportedInput {
+                msg: "input value is not hashable".into(),
+                input: format!("input type: {:?}", value.get_type()),
+                msg_span: span,
+                input_span: value.span(),
+            }),
         }
     }
 
@@ -178,8 +180,12 @@ impl PartialEq for HashableValue {
 #[cfg(test)]
 mod test {
     use super::*;
-    use nu_protocol::ast::{CellPath, PathMember};
-    use std::collections::{HashMap, HashSet};
+    use nu_protocol::{
+        BlockId,
+        ast::{CellPath, PathMember},
+        engine::Closure,
+    };
+    use std::collections::HashSet;
 
     #[test]
     fn from_value() {
@@ -192,7 +198,10 @@ mod test {
             (Value::int(1, span), HashableValue::Int { val: 1, span }),
             (
                 Value::filesize(1, span),
-                HashableValue::Filesize { val: 1, span },
+                HashableValue::Filesize {
+                    val: 1.into(),
+                    span,
+                },
             ),
             (
                 Value::duration(1, span),
@@ -237,9 +246,21 @@ mod test {
         let span = Span::test_data();
         let values = [
             Value::list(vec![Value::bool(true, span)], span),
-            Value::closure(0, HashMap::new(), span),
+            Value::closure(
+                Closure {
+                    block_id: BlockId::new(0),
+                    captures: Vec::new(),
+                },
+                span,
+            ),
             Value::nothing(span),
-            Value::error(ShellError::DidYouMean("what?".to_string(), span), span),
+            Value::error(
+                ShellError::DidYouMean {
+                    suggestion: "what?".to_string(),
+                    span,
+                },
+                span,
+            ),
             Value::cell_path(
                 CellPath {
                     members: vec![PathMember::Int {

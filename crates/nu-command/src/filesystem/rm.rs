@@ -1,27 +1,15 @@
-use std::collections::HashMap;
-use std::io::Error;
-use std::io::ErrorKind;
+use super::util::try_interaction;
+#[allow(deprecated)]
+use nu_engine::{command_prelude::*, env::current_dir};
+use nu_glob::MatchOptions;
+use nu_path::expand_path_with;
+use nu_protocol::{
+    NuGlob, report_shell_error,
+    shell_error::{self, io::IoError},
+};
 #[cfg(unix)]
 use std::os::unix::prelude::FileTypeExt;
-use std::path::PathBuf;
-
-use super::util::try_interaction;
-
-use nu_engine::env::current_dir;
-use nu_engine::CallExt;
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{
-    Category, Example, IntoInterruptiblePipelineData, PipelineData, ShellError, Signature, Span,
-    Spanned, SyntaxShape, Type, Value,
-};
-
-const GLOB_PARAMS: nu_glob::MatchOptions = nu_glob::MatchOptions {
-    case_sensitive: true,
-    require_literal_separator: false,
-    require_literal_leading_dot: false,
-    recursive_match_hidden_dir: true,
-};
+use std::{collections::HashMap, io::Error, path::PathBuf};
 
 const TRASH_SUPPORTED: bool = cfg!(all(
     feature = "trash-support",
@@ -36,7 +24,7 @@ impl Command for Rm {
         "rm"
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Remove files and directories."
     }
 
@@ -45,13 +33,9 @@ impl Command for Rm {
     }
 
     fn signature(&self) -> Signature {
-        let sig = Signature::build("rm")
+        Signature::build("rm")
             .input_output_types(vec![(Type::Nothing, Type::Nothing)])
-            .required(
-                "filename",
-                SyntaxShape::Filepath,
-                "the path of the file you want to remove",
-            )
+            .rest("paths", SyntaxShape::OneOf(vec![SyntaxShape::GlobPattern, SyntaxShape::String]), "The file paths(s) to remove.")
             .switch(
                 "trash",
                 "move to the platform's trash instead of permanently deleting. not used on android and ios",
@@ -61,8 +45,8 @@ impl Command for Rm {
                 "permanent",
                 "delete permanently, ignoring the 'always_trash' config option. always enabled on android and ios",
                 Some('p'),
-            );
-        sig.switch("recursive", "delete subdirectories recursively", Some('r'))
+            )
+            .switch("recursive", "delete subdirectories recursively", Some('r'))
             .switch("force", "suppress error when no file", Some('f'))
             .switch("verbose", "print names of deleted files", Some('v'))
             .switch("interactive", "ask user to confirm action", Some('i'))
@@ -70,11 +54,6 @@ impl Command for Rm {
                 "interactive-once",
                 "ask user to confirm action only once",
                 Some('I'),
-            )
-            .rest(
-                "rest",
-                SyntaxShape::GlobPattern,
-                "additional file path(s) to remove",
             )
             .category(Category::FileSystem)
     }
@@ -89,10 +68,9 @@ impl Command for Rm {
         rm(engine_state, stack, call)
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         let mut examples = vec![Example {
-            description:
-                "Delete, or move a file to the trash (based on the 'always_trash' config option)",
+            description: "Delete, or move a file to the trash (based on the 'always_trash' config option)",
             example: "rm file.txt",
             result: None,
         }];
@@ -130,105 +108,116 @@ fn rm(
     stack: &mut Stack,
     call: &Call,
 ) -> Result<PipelineData, ShellError> {
-    let trash = call.has_flag("trash");
-    let permanent = call.has_flag("permanent");
-    let recursive = call.has_flag("recursive");
-    let force = call.has_flag("force");
-    let verbose = call.has_flag("verbose");
-    let interactive = call.has_flag("interactive");
-    let interactive_once = call.has_flag("interactive-once") && !interactive;
+    let trash = call.has_flag(engine_state, stack, "trash")?;
+    let permanent = call.has_flag(engine_state, stack, "permanent")?;
+    let recursive = call.has_flag(engine_state, stack, "recursive")?;
+    let force = call.has_flag(engine_state, stack, "force")?;
+    let verbose = call.has_flag(engine_state, stack, "verbose")?;
+    let interactive = call.has_flag(engine_state, stack, "interactive")?;
+    let interactive_once = call.has_flag(engine_state, stack, "interactive-once")? && !interactive;
 
-    let ctrlc = engine_state.ctrlc.clone();
+    let mut paths = call.rest::<Spanned<NuGlob>>(engine_state, stack, 0)?;
 
-    let mut targets: Vec<Spanned<String>> = call.rest(engine_state, stack, 0)?;
+    if paths.is_empty() {
+        return Err(ShellError::MissingParameter {
+            param_name: "requires file paths".to_string(),
+            span: call.head,
+        });
+    }
 
     let mut unique_argument_check = None;
 
+    #[allow(deprecated)]
     let currentdir_path = current_dir(engine_state, stack)?;
 
     let home: Option<String> = nu_path::home_dir().map(|path| {
         {
             if path.exists() {
-                match nu_path::canonicalize_with(&path, &currentdir_path) {
-                    Ok(canon_path) => canon_path,
-                    Err(_) => path,
-                }
+                nu_path::canonicalize_with(&path, &currentdir_path).unwrap_or(path.into())
             } else {
-                path
+                path.into()
             }
         }
         .to_string_lossy()
         .into()
     });
 
-    for (idx, path) in targets.clone().into_iter().enumerate() {
-        if let Some(ref home) = home {
-            if &path.item == home {
-                unique_argument_check = Some(path.span);
-            }
+    for (idx, path) in paths.clone().into_iter().enumerate() {
+        if let Some(ref home) = home
+            && expand_path_with(path.item.as_ref(), &currentdir_path, path.item.is_expand())
+                .to_string_lossy()
+                .as_ref()
+                == home.as_str()
+        {
+            unique_argument_check = Some(path.span);
         }
         let corrected_path = Spanned {
-            item: nu_utils::strip_ansi_string_unlikely(path.item),
+            item: match path.item {
+                NuGlob::DoNotExpand(s) => {
+                    NuGlob::DoNotExpand(nu_utils::strip_ansi_string_unlikely(s))
+                }
+                NuGlob::Expand(s) => NuGlob::Expand(nu_utils::strip_ansi_string_unlikely(s)),
+            },
             span: path.span,
         };
-        let _ = std::mem::replace(&mut targets[idx], corrected_path);
+        let _ = std::mem::replace(&mut paths[idx], corrected_path);
     }
 
     let span = call.head;
-    let rm_always_trash = engine_state.get_config().rm_always_trash;
+    let rm_always_trash = stack.get_config(engine_state).rm.always_trash;
 
     if !TRASH_SUPPORTED {
         if rm_always_trash {
-            return Err(ShellError::GenericError(
-                "Cannot execute `rm`; the current configuration specifies \
+            return Err(ShellError::GenericError {
+                error: "Cannot execute `rm`; the current configuration specifies \
                     `always_trash = true`, but the current nu executable was not \
                     built with feature `trash_support`."
                     .into(),
-                "trash required to be true but not supported".into(),
-                Some(span),
-                None,
-                Vec::new(),
-            ));
+                msg: "trash required to be true but not supported".into(),
+                span: Some(span),
+                help: None,
+                inner: vec![],
+            });
         } else if trash {
-            return Err(ShellError::GenericError(
-                "Cannot execute `rm` with option `--trash`; feature `trash-support` not enabled or on an unsupported platform"
+            return Err(ShellError::GenericError{
+                error: "Cannot execute `rm` with option `--trash`; feature `trash-support` not enabled or on an unsupported platform"
                     .into(),
-                "this option is only available if nu is built with the `trash-support` feature and the platform supports trash"
+                msg: "this option is only available if nu is built with the `trash-support` feature and the platform supports trash"
                     .into(),
-                Some(span),
-                None,
-                Vec::new(),
-            ));
+                span: Some(span),
+                help: None,
+                inner: vec![],
+            });
         }
     }
 
-    if targets.is_empty() {
-        return Err(ShellError::GenericError(
-            "rm requires target paths".into(),
-            "needs parameter".into(),
-            Some(span),
-            None,
-            Vec::new(),
-        ));
+    if paths.is_empty() {
+        return Err(ShellError::GenericError {
+            error: "rm requires target paths".into(),
+            msg: "needs parameter".into(),
+            span: Some(span),
+            help: None,
+            inner: vec![],
+        });
     }
 
     if unique_argument_check.is_some() && !(interactive_once || interactive) {
-        return Err(ShellError::GenericError(
-            "You are trying to remove your home dir".into(),
-            "If you really want to remove your home dir, please use -I or -i".into(),
-            unique_argument_check,
-            None,
-            Vec::new(),
-        ));
+        return Err(ShellError::GenericError {
+            error: "You are trying to remove your home dir".into(),
+            msg: "If you really want to remove your home dir, please use -I or -i".into(),
+            span: unique_argument_check,
+            help: None,
+            inner: vec![],
+        });
     }
 
     let targets_span = Span::new(
-        targets
+        paths
             .iter()
             .map(|x| x.span.start)
             .min()
             .expect("targets were empty"),
-        targets
+        paths
             .iter()
             .map(|x| x.span.end)
             .max()
@@ -238,31 +227,38 @@ fn rm(
     let (mut target_exists, mut empty_span) = (false, call.head);
     let mut all_targets: HashMap<PathBuf, Span> = HashMap::new();
 
-    for target in targets {
-        if currentdir_path.to_string_lossy() == target.item
+    for target in paths {
+        let path = expand_path_with(
+            target.item.as_ref(),
+            &currentdir_path,
+            target.item.is_expand(),
+        );
+        if currentdir_path.to_string_lossy() == path.to_string_lossy()
             || currentdir_path.starts_with(format!("{}{}", target.item, std::path::MAIN_SEPARATOR))
         {
-            return Err(ShellError::GenericError(
-                "Cannot remove any parent directory".into(),
-                "cannot remove any parent directory".into(),
-                Some(target.span),
-                None,
-                Vec::new(),
-            ));
+            return Err(ShellError::GenericError {
+                error: "Cannot remove any parent directory".into(),
+                msg: "cannot remove any parent directory".into(),
+                span: Some(target.span),
+                help: None,
+                inner: vec![],
+            });
         }
 
-        let path = currentdir_path.join(&target.item);
-        match nu_glob::glob_with(
-            &path.to_string_lossy(),
-            nu_glob::MatchOptions {
+        match nu_engine::glob_from(
+            &target,
+            &currentdir_path,
+            call.head,
+            Some(MatchOptions {
                 require_literal_leading_dot: true,
-                ..GLOB_PARAMS
-            },
+                ..Default::default()
+            }),
+            engine_state.signals().clone(),
         ) {
             Ok(files) => {
-                for file in files {
+                for file in files.1 {
                     match file {
-                        Ok(ref f) => {
+                        Ok(f) => {
                             if !target_exists {
                                 target_exists = true;
                             }
@@ -275,16 +271,22 @@ fn rm(
                                 continue;
                             }
 
-                            all_targets.entry(f.clone()).or_insert_with(|| target.span);
+                            all_targets
+                                .entry(nu_path::expand_path_with(
+                                    f,
+                                    &currentdir_path,
+                                    target.item.is_expand(),
+                                ))
+                                .or_insert_with(|| target.span);
                         }
                         Err(e) => {
-                            return Err(ShellError::GenericError(
-                                format!("Could not remove {:}", path.to_string_lossy()),
-                                e.to_string(),
-                                Some(target.span),
-                                None,
-                                Vec::new(),
-                            ));
+                            return Err(ShellError::GenericError {
+                                error: format!("Could not remove {:}", path.to_string_lossy()),
+                                msg: e.to_string(),
+                                span: Some(target.span),
+                                help: None,
+                                inner: vec![],
+                            });
                         }
                     }
                 }
@@ -295,25 +297,31 @@ fn rm(
                 }
             }
             Err(e) => {
-                return Err(ShellError::GenericError(
-                    e.to_string(),
-                    e.to_string(),
-                    Some(target.span),
-                    None,
-                    Vec::new(),
-                ))
+                // glob_from may canonicalize path and return an error when a directory is not found
+                // nushell should suppress the error if `--force` is used.
+                if !(force
+                    && matches!(
+                        e,
+                        ShellError::Io(IoError {
+                            kind: shell_error::io::ErrorKind::Std(std::io::ErrorKind::NotFound, ..),
+                            ..
+                        })
+                    ))
+                {
+                    return Err(e);
+                }
             }
         };
     }
 
     if all_targets.is_empty() && !force {
-        return Err(ShellError::GenericError(
-            "File(s) not found".into(),
-            "File(s) not found".into(),
-            Some(targets_span),
-            None,
-            Vec::new(),
-        ));
+        return Err(ShellError::GenericError {
+            error: "File(s) not found".into(),
+            msg: "File(s) not found".into(),
+            span: Some(targets_span),
+            help: None,
+            inner: vec![],
+        });
     }
 
     if interactive_once {
@@ -322,129 +330,136 @@ fn rm(
             format!("rm: remove {} files? ", all_targets.len()),
         );
         if let Err(e) = interaction {
-            return Err(ShellError::GenericError(
-                format!("Error during interaction: {e:}"),
-                "could not move".into(),
-                None,
-                None,
-                Vec::new(),
-            ));
+            return Err(ShellError::GenericError {
+                error: format!("Error during interaction: {e:}"),
+                msg: "could not move".into(),
+                span: None,
+                help: None,
+                inner: vec![],
+            });
         } else if !confirmed {
-            return Ok(PipelineData::Empty);
+            return Ok(PipelineData::empty());
         }
     }
 
-    all_targets
-        .into_iter()
-        .map(move |(f, span)| {
-            let is_empty = || match f.read_dir() {
-                Ok(mut p) => p.next().is_none(),
-                Err(_) => false,
-            };
+    let iter = all_targets.into_iter().map(move |(f, span)| {
+        let is_empty = || match f.read_dir() {
+            Ok(mut p) => p.next().is_none(),
+            Err(_) => false,
+        };
 
-            if let Ok(metadata) = f.symlink_metadata() {
-                #[cfg(unix)]
-                let is_socket = metadata.file_type().is_socket();
-                #[cfg(unix)]
-                let is_fifo = metadata.file_type().is_fifo();
+        if let Ok(metadata) = f.symlink_metadata() {
+            #[cfg(unix)]
+            let is_socket = metadata.file_type().is_socket();
+            #[cfg(unix)]
+            let is_fifo = metadata.file_type().is_fifo();
 
-                #[cfg(not(unix))]
-                let is_socket = false;
-                #[cfg(not(unix))]
-                let is_fifo = false;
+            #[cfg(not(unix))]
+            let is_socket = false;
+            #[cfg(not(unix))]
+            let is_fifo = false;
 
-                if metadata.is_file()
-                    || metadata.file_type().is_symlink()
-                    || recursive
-                    || is_socket
-                    || is_fifo
-                    || is_empty()
-                {
-                    let (interaction, confirmed) = try_interaction(
-                        interactive,
-                        format!("rm: remove '{}'? ", f.to_string_lossy()),
-                    );
+            if metadata.is_file()
+                || metadata.file_type().is_symlink()
+                || recursive
+                || is_socket
+                || is_fifo
+                || is_empty()
+            {
+                let (interaction, confirmed) = try_interaction(
+                    interactive,
+                    format!("rm: remove '{}'? ", f.to_string_lossy()),
+                );
 
-                    let result = if let Err(e) = interaction {
-                        let e = Error::new(ErrorKind::Other, &*e.to_string());
-                        Err(e)
-                    } else if interactive && !confirmed {
-                        Ok(())
-                    } else if TRASH_SUPPORTED && (trash || (rm_always_trash && !permanent)) {
-                        #[cfg(all(
-                            feature = "trash-support",
-                            not(any(target_os = "android", target_os = "ios"))
-                        ))]
-                        {
-                            trash::delete(&f).map_err(|e: trash::Error| {
-                                Error::new(ErrorKind::Other, format!("{e:?}\nTry '--trash' flag"))
-                            })
-                        }
-
-                        // Should not be reachable since we error earlier if
-                        // these options are given on an unsupported platform
-                        #[cfg(any(
-                            not(feature = "trash-support"),
-                            target_os = "android",
-                            target_os = "ios"
-                        ))]
-                        {
-                            unreachable!()
-                        }
-                    } else if metadata.is_file()
-                        || is_socket
-                        || is_fifo
-                        || metadata.file_type().is_symlink()
+                let result = if let Err(e) = interaction {
+                    Err(Error::other(&*e.to_string()))
+                } else if interactive && !confirmed {
+                    Ok(())
+                } else if TRASH_SUPPORTED && (trash || (rm_always_trash && !permanent)) {
+                    #[cfg(all(
+                        feature = "trash-support",
+                        not(any(target_os = "android", target_os = "ios"))
+                    ))]
                     {
-                        std::fs::remove_file(&f)
-                    } else {
-                        std::fs::remove_dir_all(&f)
-                    };
-
-                    if let Err(e) = result {
-                        let msg = format!("Could not delete {:}: {e:}", f.to_string_lossy());
-                        Value::error(ShellError::RemoveNotPossible(msg, span), span)
-                    } else if verbose {
-                        let msg = if interactive && !confirmed {
-                            "not deleted"
-                        } else {
-                            "deleted"
-                        };
-                        let val = format!("{} {:}", msg, f.to_string_lossy());
-                        Value::string(val, span)
-                    } else {
-                        Value::nothing(span)
+                        trash::delete(&f).map_err(|e: trash::Error| {
+                            Error::other(format!("{e:?}\nTry '--permanent' flag"))
+                        })
                     }
+
+                    // Should not be reachable since we error earlier if
+                    // these options are given on an unsupported platform
+                    #[cfg(any(
+                        not(feature = "trash-support"),
+                        target_os = "android",
+                        target_os = "ios"
+                    ))]
+                    {
+                        unreachable!()
+                    }
+                } else if metadata.is_symlink() {
+                    // In Windows, symlink pointing to a directory can be removed using
+                    // std::fs::remove_dir instead of std::fs::remove_file.
+                    #[cfg(windows)]
+                    {
+                        f.metadata().and_then(|metadata| {
+                            if metadata.is_dir() {
+                                std::fs::remove_dir(&f)
+                            } else {
+                                std::fs::remove_file(&f)
+                            }
+                        })
+                    }
+
+                    #[cfg(not(windows))]
+                    std::fs::remove_file(&f)
+                } else if metadata.is_file() || is_socket || is_fifo {
+                    std::fs::remove_file(&f)
                 } else {
-                    let msg = format!("Cannot remove {:}. try --recursive", f.to_string_lossy());
-                    Value::error(
-                        ShellError::GenericError(
-                            msg,
-                            "cannot remove non-empty directory".into(),
-                            Some(span),
-                            None,
-                            Vec::new(),
-                        ),
-                        span,
-                    )
+                    std::fs::remove_dir_all(&f)
+                };
+
+                if let Err(e) = result {
+                    Err(ShellError::Io(IoError::new(e, span, f)))
+                } else if verbose {
+                    let msg = if interactive && !confirmed {
+                        "not deleted"
+                    } else {
+                        "deleted"
+                    };
+                    Ok(Some(format!("{} {:}", msg, f.to_string_lossy())))
+                } else {
+                    Ok(None)
                 }
             } else {
-                let msg = format!("no such file or directory: {:}", f.to_string_lossy());
-                Value::error(
-                    ShellError::GenericError(
-                        msg,
-                        "no such file or directory".into(),
-                        Some(span),
-                        None,
-                        Vec::new(),
-                    ),
-                    span,
-                )
+                let error = format!("Cannot remove {:}. try --recursive", f.to_string_lossy());
+                Err(ShellError::GenericError {
+                    error,
+                    msg: "cannot remove non-empty directory".into(),
+                    span: Some(span),
+                    help: None,
+                    inner: vec![],
+                })
             }
-        })
-        .filter(|x| !matches!(x.get_type(), Type::Nothing))
-        .into_pipeline_data(ctrlc)
-        .print_not_formatted(engine_state, false, true)?;
+        } else {
+            let error = format!("no such file or directory: {:}", f.to_string_lossy());
+            Err(ShellError::GenericError {
+                error,
+                msg: "no such file or directory".into(),
+                span: Some(span),
+                help: None,
+                inner: vec![],
+            })
+        }
+    });
+
+    for result in iter {
+        engine_state.signals().check(&call.head)?;
+        match result {
+            Ok(None) => {}
+            Ok(Some(msg)) => eprintln!("{msg}"),
+            Err(err) => report_shell_error(engine_state, &err),
+        }
+    }
 
     Ok(PipelineData::empty())
 }

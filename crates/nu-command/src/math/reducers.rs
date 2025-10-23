@@ -23,29 +23,17 @@ pub fn reducer_for(command: Reduce) -> ReducerFunction {
 pub fn max(data: Vec<Value>, span: Span, head: Span) -> Result<Value, ShellError> {
     let mut biggest = data
         .first()
-        .ok_or_else(|| {
-            ShellError::UnsupportedInput(
-                "Empty input".to_string(),
-                "value originates from here".into(),
-                head,
-                span,
-            )
+        .ok_or_else(|| ShellError::UnsupportedInput {
+            msg: "Empty input".to_string(),
+            input: "value originates from here".into(),
+            msg_span: head,
+            input_span: span,
         })?
         .clone();
 
     for value in &data {
-        if let Some(result) = value.partial_cmp(&biggest) {
-            if result == Ordering::Greater {
-                biggest = value.clone();
-            }
-        } else {
-            return Err(ShellError::OperatorMismatch {
-                op_span: head,
-                lhs_ty: biggest.get_type().to_string(),
-                lhs_span: biggest.span(),
-                rhs_ty: value.get_type().to_string(),
-                rhs_span: value.span(),
-            });
+        if value.partial_cmp(&biggest) == Some(Ordering::Greater) {
+            biggest = value.clone();
         }
     }
     Ok(biggest)
@@ -54,36 +42,24 @@ pub fn max(data: Vec<Value>, span: Span, head: Span) -> Result<Value, ShellError
 pub fn min(data: Vec<Value>, span: Span, head: Span) -> Result<Value, ShellError> {
     let mut smallest = data
         .first()
-        .ok_or_else(|| {
-            ShellError::UnsupportedInput(
-                "Empty input".to_string(),
-                "value originates from here".into(),
-                head,
-                span,
-            )
+        .ok_or_else(|| ShellError::UnsupportedInput {
+            msg: "Empty input".to_string(),
+            input: "value originates from here".into(),
+            msg_span: head,
+            input_span: span,
         })?
         .clone();
 
     for value in &data {
-        if let Some(result) = value.partial_cmp(&smallest) {
-            if result == Ordering::Less {
-                smallest = value.clone();
-            }
-        } else {
-            return Err(ShellError::OperatorMismatch {
-                op_span: head,
-                lhs_ty: smallest.get_type().to_string(),
-                lhs_span: smallest.span(),
-                rhs_ty: value.get_type().to_string(),
-                rhs_span: value.span(),
-            });
+        if value.partial_cmp(&smallest) == Some(Ordering::Less) {
+            smallest = value.clone();
         }
     }
     Ok(smallest)
 }
 
 pub fn sum(data: Vec<Value>, span: Span, head: Span) -> Result<Value, ShellError> {
-    let initial_value = data.get(0);
+    let initial_value = data.first();
 
     let mut acc = match initial_value {
         Some(v) => {
@@ -96,12 +72,12 @@ pub fn sum(data: Vec<Value>, span: Span, head: Span) -> Result<Value, ShellError
             }
         }
 
-        None => Err(ShellError::UnsupportedInput(
-            "Empty input".to_string(),
-            "value originates from here".into(),
-            head,
-            span,
-        )),
+        None => Err(ShellError::UnsupportedInput {
+            msg: "Empty input".to_string(),
+            input: "value originates from here".into(),
+            msg_span: head,
+            input_span: span,
+        }),
     }?;
 
     for value in &data {
@@ -114,12 +90,16 @@ pub fn sum(data: Vec<Value>, span: Span, head: Span) -> Result<Value, ShellError
             }
             Value::Error { error, .. } => return Err(*error.clone()),
             other => {
-                return Err(ShellError::UnsupportedInput(
-                    "Attempted to compute the sum of a value that cannot be summed".to_string(),
-                    "value originates from here".into(),
-                    head,
-                    other.span(),
-                ));
+                return Err(ShellError::UnsupportedInput {
+                    msg: format!(
+                        "Attempted to compute the sum of a value '{}' that cannot be summed with a type of `{}`.",
+                        other.coerce_string()?,
+                        other.get_type()
+                    ),
+                    input: "value originates from here".into(),
+                    msg_span: head,
+                    input_span: other.span(),
+                });
             }
         }
     }
@@ -127,7 +107,7 @@ pub fn sum(data: Vec<Value>, span: Span, head: Span) -> Result<Value, ShellError
 }
 
 pub fn product(data: Vec<Value>, span: Span, head: Span) -> Result<Value, ShellError> {
-    let initial_value = data.get(0);
+    let initial_value = data.first();
 
     let mut acc = match initial_value {
         Some(v) => {
@@ -137,12 +117,12 @@ pub fn product(data: Vec<Value>, span: Span, head: Span) -> Result<Value, ShellE
                 _ => Ok(Value::nothing(head)),
             }
         }
-        None => Err(ShellError::UnsupportedInput(
-            "Empty input".to_string(),
-            "value originates from here".into(),
-            head,
-            span,
-        )),
+        None => Err(ShellError::UnsupportedInput {
+            msg: "Empty input".to_string(),
+            input: "value originates from here".into(),
+            msg_span: head,
+            input_span: span,
+        }),
     }?;
 
     for value in &data {
@@ -152,13 +132,16 @@ pub fn product(data: Vec<Value>, span: Span, head: Span) -> Result<Value, ShellE
             }
             Value::Error { error, .. } => return Err(*error.clone()),
             other => {
-                return Err(ShellError::UnsupportedInput(
-                    "Attempted to compute the product of a value that cannot be multiplied"
-                        .to_string(),
-                    "value originates from here".into(),
-                    head,
-                    other.span(),
-                ));
+                return Err(ShellError::UnsupportedInput {
+                    msg: format!(
+                        "Attempted to compute the product of a value '{}' that cannot be multiplied with a type of `{}`.",
+                        other.coerce_string()?,
+                        other.get_type()
+                    ),
+                    input: "value originates from here".into(),
+                    msg_span: head,
+                    input_span: other.span(),
+                });
             }
         }
     }

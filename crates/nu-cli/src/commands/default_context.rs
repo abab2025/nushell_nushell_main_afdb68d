@@ -1,6 +1,5 @@
-use nu_protocol::engine::{EngineState, StateWorkingSet};
-
 use crate::commands::*;
+use nu_protocol::engine::{EngineState, StateWorkingSet};
 
 pub fn add_cli_context(mut engine_state: EngineState) -> EngineState {
     let delta = {
@@ -14,12 +13,20 @@ pub fn add_cli_context(mut engine_state: EngineState) -> EngineState {
 
         bind_command! {
             Commandline,
+            CommandlineEdit,
+            CommandlineGetCursor,
+            CommandlineSetCursor,
             History,
-            HistorySession,
             Keybindings,
             KeybindingsDefault,
             KeybindingsList,
             KeybindingsListen,
+        };
+
+        #[cfg(feature = "sqlite")]
+        bind_command! {
+            HistoryImport,
+            HistorySession
         };
 
         working_set.render()

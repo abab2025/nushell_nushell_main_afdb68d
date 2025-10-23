@@ -1,12 +1,5 @@
-use nu_engine::CallExt;
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{
-    Category, Example, IntoPipelineData, PipelineData, Record, ShellError, Signature, Span,
-    SyntaxShape, Type, Value,
-};
-
-use super::{vertical_rotate_value, VerticalDirection};
+use super::{VerticalDirection, vertical_rotate_value};
+use nu_engine::command_prelude::*;
 
 #[derive(Clone)]
 pub struct RollDown;
@@ -23,37 +16,33 @@ impl Command for RollDown {
     fn signature(&self) -> Signature {
         Signature::build(self.name())
             // TODO: It also operates on List
-            .input_output_types(vec![(Type::Table(vec![]), Type::Table(vec![]))])
+            .input_output_types(vec![(Type::table(), Type::table())])
             .named("by", SyntaxShape::Int, "Number of rows to roll", Some('b'))
             .category(Category::Filters)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Roll table rows down."
     }
 
-    fn examples(&self) -> Vec<Example> {
-        let columns = vec!["a".to_string(), "b".to_string()];
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![Example {
             description: "Rolls rows down of a table",
             example: "[[a b]; [1 2] [3 4] [5 6]] | roll down",
-            result: Some(Value::list(
-                vec![
-                    Value::test_record(Record {
-                        cols: columns.clone(),
-                        vals: vec![Value::test_int(5), Value::test_int(6)],
-                    }),
-                    Value::test_record(Record {
-                        cols: columns.clone(),
-                        vals: vec![Value::test_int(1), Value::test_int(2)],
-                    }),
-                    Value::test_record(Record {
-                        cols: columns,
-                        vals: vec![Value::test_int(3), Value::test_int(4)],
-                    }),
-                ],
-                Span::test_data(),
-            )),
+            result: Some(Value::test_list(vec![
+                Value::test_record(record! {
+                    "a" => Value::test_int(5),
+                    "b" => Value::test_int(6),
+                }),
+                Value::test_record(record! {
+                    "a" => Value::test_int(1),
+                    "b" => Value::test_int(2),
+                }),
+                Value::test_record(record! {
+                    "a" => Value::test_int(3),
+                    "b" => Value::test_int(4),
+                }),
+            ])),
         }]
     }
 
@@ -67,7 +56,7 @@ impl Command for RollDown {
         let by: Option<usize> = call.get_flag(engine_state, stack, "by")?;
         let metadata = input.metadata();
 
-        let value = input.into_value(call.head);
+        let value = input.into_value(call.head)?;
         let rotated_value = vertical_rotate_value(value, by, VerticalDirection::Down)?;
 
         Ok(rotated_value.into_pipeline_data().set_metadata(metadata))

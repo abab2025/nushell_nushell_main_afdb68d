@@ -1,11 +1,8 @@
 use super::super::SQLiteDatabase;
 use crate::database::values::definitions::{db_row::DbRow, db_table::DbTable};
-use nu_protocol::{
-    ast::Call,
-    engine::{Command, EngineState, Stack},
-    record, Category, Example, PipelineData, Record, ShellError, Signature, Span, Type, Value,
-};
+use nu_engine::command_prelude::*;
 use rusqlite::Connection;
+
 #[derive(Clone)]
 pub struct SchemaDb;
 
@@ -17,14 +14,14 @@ impl Command for SchemaDb {
     fn signature(&self) -> Signature {
         Signature::build(self.name())
             .input_output_types(vec![(Type::Any, Type::Any)])
-            .category(Category::Custom("database".into()))
+            .category(Category::Database)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Show the schema of a SQLite database."
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![Example {
             description: "Show the schema of a SQLite database",
             example: r#"open foo.db | schema"#,
@@ -47,15 +44,15 @@ impl Command for SchemaDb {
 
         let sqlite_db = SQLiteDatabase::try_from_pipeline(input, span)?;
         let conn = open_sqlite_db_connection(&sqlite_db, span)?;
-        let tables = sqlite_db.get_tables(&conn).map_err(|e| {
-            ShellError::GenericError(
-                "Error reading tables".into(),
-                e.to_string(),
-                Some(span),
-                None,
-                Vec::new(),
-            )
-        })?;
+        let tables = sqlite_db
+            .get_tables(&conn)
+            .map_err(|e| ShellError::GenericError {
+                error: "Error reading tables".into(),
+                msg: e.to_string(),
+                span: Some(span),
+                help: None,
+                inner: vec![],
+            })?;
 
         let mut tables_record = Record::new();
         for table in tables {
@@ -82,19 +79,17 @@ impl Command for SchemaDb {
 
         // TODO: add views and triggers
 
-        Ok(PipelineData::Value(Value::record(record, span), None))
+        Ok(PipelineData::value(Value::record(record, span), None))
     }
 }
 
 fn open_sqlite_db_connection(db: &SQLiteDatabase, span: Span) -> Result<Connection, ShellError> {
-    db.open_connection().map_err(|e| {
-        ShellError::GenericError(
-            "Error opening file".into(),
-            e.to_string(),
-            Some(span),
-            None,
-            Vec::new(),
-        )
+    db.open_connection().map_err(|e| ShellError::GenericError {
+        error: "Error opening file".into(),
+        msg: e.to_string(),
+        span: Some(span),
+        help: None,
+        inner: vec![],
     })
 }
 
@@ -104,15 +99,15 @@ fn get_table_columns(
     table: &DbTable,
     span: Span,
 ) -> Result<Vec<Value>, ShellError> {
-    let columns = db.get_columns(conn, table).map_err(|e| {
-        ShellError::GenericError(
-            "Error getting database columns".into(),
-            e.to_string(),
-            Some(span),
-            None,
-            Vec::new(),
-        )
-    })?;
+    let columns = db
+        .get_columns(conn, table)
+        .map_err(|e| ShellError::GenericError {
+            error: "Error getting database columns".into(),
+            msg: e.to_string(),
+            span: Some(span),
+            help: None,
+            inner: vec![],
+        })?;
 
     // a record of column name = column value
     let mut column_info = vec![];
@@ -136,15 +131,15 @@ fn get_table_constraints(
     table: &DbTable,
     span: Span,
 ) -> Result<Vec<Value>, ShellError> {
-    let constraints = db.get_constraints(conn, table).map_err(|e| {
-        ShellError::GenericError(
-            "Error getting DB constraints".into(),
-            e.to_string(),
-            Some(span),
-            None,
-            Vec::new(),
-        )
-    })?;
+    let constraints = db
+        .get_constraints(conn, table)
+        .map_err(|e| ShellError::GenericError {
+            error: "Error getting DB constraints".into(),
+            msg: e.to_string(),
+            span: Some(span),
+            help: None,
+            inner: vec![],
+        })?;
     let mut constraint_info = vec![];
     for constraint in constraints {
         constraint_info.push(Value::record(
@@ -167,15 +162,15 @@ fn get_table_foreign_keys(
     table: &DbTable,
     span: Span,
 ) -> Result<Vec<Value>, ShellError> {
-    let foreign_keys = db.get_foreign_keys(conn, table).map_err(|e| {
-        ShellError::GenericError(
-            "Error getting DB Foreign Keys".into(),
-            e.to_string(),
-            Some(span),
-            None,
-            Vec::new(),
-        )
-    })?;
+    let foreign_keys = db
+        .get_foreign_keys(conn, table)
+        .map_err(|e| ShellError::GenericError {
+            error: "Error getting DB Foreign Keys".into(),
+            msg: e.to_string(),
+            span: Some(span),
+            help: None,
+            inner: vec![],
+        })?;
     let mut foreign_key_info = vec![];
     for fk in foreign_keys {
         foreign_key_info.push(Value::record(
@@ -197,15 +192,15 @@ fn get_table_indexes(
     table: &DbTable,
     span: Span,
 ) -> Result<Vec<Value>, ShellError> {
-    let indexes = db.get_indexes(conn, table).map_err(|e| {
-        ShellError::GenericError(
-            "Error getting DB Indexes".into(),
-            e.to_string(),
-            Some(span),
-            None,
-            Vec::new(),
-        )
-    })?;
+    let indexes = db
+        .get_indexes(conn, table)
+        .map_err(|e| ShellError::GenericError {
+            error: "Error getting DB Indexes".into(),
+            msg: e.to_string(),
+            span: Some(span),
+            help: None,
+            inner: vec![],
+        })?;
     let mut index_info = vec![];
     for index in indexes {
         index_info.push(Value::record(

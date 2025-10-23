@@ -1,16 +1,12 @@
-use nu_engine::CallExt;
-use nu_protocol::ast::Call;
-use nu_protocol::engine::{Command, EngineState, Stack};
-use nu_protocol::{
-    Category, Example, PipelineData, Range, ShellError, Signature, SyntaxShape, Type, Value,
-};
-use rand::prelude::{thread_rng, Rng};
-use std::cmp::Ordering;
+use nu_engine::command_prelude::*;
+use nu_protocol::Range;
+use rand::random_range;
+use std::ops::Bound;
 
 #[derive(Clone)]
-pub struct SubCommand;
+pub struct RandomInt;
 
-impl Command for SubCommand {
+impl Command for RandomInt {
     fn name(&self) -> &str {
         "random int"
     }
@@ -19,11 +15,15 @@ impl Command for SubCommand {
         Signature::build("random int")
             .input_output_types(vec![(Type::Nothing, Type::Int)])
             .allow_variants_without_examples(true)
-            .optional("range", SyntaxShape::Range, "Range of values")
+            .optional(
+                "range",
+                SyntaxShape::Range,
+                "Range of potential values, inclusive of both start and end values.",
+            )
             .category(Category::Random)
     }
 
-    fn usage(&self) -> &str {
+    fn description(&self) -> &str {
         "Generate a random integer [min..max]."
     }
 
@@ -41,15 +41,15 @@ impl Command for SubCommand {
         integer(engine_state, stack, call)
     }
 
-    fn examples(&self) -> Vec<Example> {
+    fn examples(&self) -> Vec<Example<'_>> {
         vec![
             Example {
-                description: "Generate an unconstrained random integer",
+                description: "Generate a non-negative random integer",
                 example: "random int",
                 result: None,
             },
             Example {
-                description: "Generate a random integer less than or equal to 500",
+                description: "Generate a random integer between 0 (inclusive) and 500 (inclusive)",
                 example: "random int ..500",
                 result: None,
             },
@@ -59,8 +59,8 @@ impl Command for SubCommand {
                 result: None,
             },
             Example {
-                description: "Generate a random integer between 1 and 10",
-                example: "random int 1..10",
+                description: "Generate a random integer between -10 (inclusive) and 10 (inclusive)",
+                example: "random int (-10)..10",
                 result: None,
             },
         ]
@@ -73,33 +73,44 @@ fn integer(
     call: &Call,
 ) -> Result<PipelineData, ShellError> {
     let span = call.head;
-    let range: Option<Range> = call.opt(engine_state, stack, 0)?;
+    let range: Option<Spanned<Range>> = call.opt(engine_state, stack, 0)?;
 
-    let (min, max) = if let Some(r) = range {
-        if r.is_end_inclusive() {
-            (r.from.as_int()?, r.to.as_int()?)
-        } else if r.to.as_int()? > 0 {
-            (r.from.as_int()?, r.to.as_int()? - 1)
-        } else {
-            (0, 0)
+    match range {
+        Some(range) => {
+            let range_span = range.span;
+            match range.item {
+                Range::IntRange(range) => {
+                    if range.step() < 0 {
+                        return Err(ShellError::InvalidRange {
+                            left_flank: range.start().to_string(),
+                            right_flank: match range.end() {
+                                Bound::Included(end) | Bound::Excluded(end) => end.to_string(),
+                                Bound::Unbounded => "".into(),
+                            },
+                            span: range_span,
+                        });
+                    }
+
+                    let value = match range.end() {
+                        Bound::Included(end) => random_range(range.start()..=end),
+                        Bound::Excluded(end) => random_range(range.start()..end),
+                        Bound::Unbounded => random_range(range.start()..=i64::MAX),
+                    };
+
+                    Ok(PipelineData::value(Value::int(value, span), None))
+                }
+                Range::FloatRange(_) => Err(ShellError::UnsupportedInput {
+                    msg: "float range".into(),
+                    input: "value originates from here".into(),
+                    msg_span: call.head,
+                    input_span: range.span,
+                }),
+            }
         }
-    } else {
-        (0, i64::MAX)
-    };
-
-    match min.partial_cmp(&max) {
-        Some(Ordering::Greater) => Err(ShellError::InvalidRange {
-            left_flank: min.to_string(),
-            right_flank: max.to_string(),
-            span,
-        }),
-        Some(Ordering::Equal) => Ok(PipelineData::Value(Value::int(min, span), None)),
-        _ => {
-            let mut thread_rng = thread_rng();
-            let result: i64 = thread_rng.gen_range(min..=max);
-
-            Ok(PipelineData::Value(Value::int(result, span), None))
-        }
+        None => Ok(PipelineData::value(
+            Value::int(random_range(0..=i64::MAX), span),
+            None,
+        )),
     }
 }
 
@@ -111,6 +122,6 @@ mod test {
     fn test_examples() {
         use crate::test_examples;
 
-        test_examples(SubCommand {})
+        test_examples(RandomInt {})
     }
 }
